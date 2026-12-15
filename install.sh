@@ -52,9 +52,9 @@ dl_bases() {
     "$RAW_BASE" \
     "https://gh-proxy.com/${RAW_BASE}" \
     "https://ghfast.top/${RAW_BASE}" \
+    "https://cdn.jsdelivr.net/gh/${REPO}@${BRANCH}" \
     "https://ghproxy.net/${RAW_BASE}" \
-    "https://raw.gitmirror.com/${REPO}/${BRANCH}" \
-    "https://cdn.jsdelivr.net/gh/${REPO}@${BRANCH}"
+    "https://raw.gitmirror.com/${REPO}/${BRANCH}"
 }
 
 # $1=URL $2=目标文件。0=成功 1=下载失败 2=没有下载工具
