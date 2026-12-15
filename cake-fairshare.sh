@@ -14,11 +14,17 @@
 #   cake-fairshare --help
 #
 # 依赖：iproute2、bash。Debian 12 / Ubuntu 22.04+ 内核自带 sch_cake。
+#
+# 安装（两条任选，国内推荐第二条）：
+#   bash <(curl -fsSL https://raw.githubusercontent.com/hankepeng/cake-fairshare/main/install.sh)
+#   bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hankepeng/cake-fairshare/main/install.sh)
+#
+# 在线升级同样支持国内镜像自动回退（13) 在线升级），无需手动配代理。
 # =============================================================================
 
 set -uo pipefail
 
-VERSION="3.6.23"
+VERSION="3.6.24"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -2590,6 +2596,21 @@ EOF
 UPGRADE_REPO="${UPGRADE_REPO:-hankepeng/cake-fairshare}"
 UPGRADE_BASE="${UPGRADE_BASE:-https://raw.githubusercontent.com/hankepeng/cake-fairshare/main}"
 
+# 国内镜像候选。raw.githubusercontent.com 在国内基本不通，按顺序回退。
+# 自建镜像可用 CAKE_DL_BASE 覆盖（优先级最高）。
+upgrade_bases() {
+  if [ -n "${CAKE_DL_BASE:-}" ]; then
+    printf '%s\n' "${CAKE_DL_BASE%/}"
+  fi
+  printf '%s\n' \
+    "$UPGRADE_BASE" \
+    "https://gh-proxy.com/${UPGRADE_BASE}" \
+    "https://ghfast.top/${UPGRADE_BASE}" \
+    "https://ghproxy.net/${UPGRADE_BASE}" \
+    "https://raw.gitmirror.com/${UPGRADE_REPO}/main" \
+    "https://cdn.jsdelivr.net/gh/${UPGRADE_REPO}@main"
+}
+
 script_version_of() {
   grep -m1 '^VERSION=' "$1" 2>/dev/null \
     | sed -E 's/^VERSION="?([^"]*)"?.*/\1/' | tr -d '\r'
@@ -2605,40 +2626,44 @@ ver_newer() {
 
 fetch_latest() {
   # 下载最新脚本到 $1。0=成功 1=网络失败 2=没有下载工具
-  local dest="$1" url i rc
-  url="${UPGRADE_BASE%/}/cake-fairshare.sh"
-  if command -v curl >/dev/null 2>&1; then
-    # 优先走 API：raw 的 CDN 有缓存，刚发版时可能还拿到上一版（踩过一次）
-    for i in 1 2 3; do
-      if curl -fsSL --connect-timeout 8 --max-time 20 \
-        -H "Accept: application/vnd.github.raw" \
-        "https://api.github.com/repos/${UPGRADE_REPO}/contents/cake-fairshare.sh?ref=main" \
-        -o "$dest" 2>/dev/null && [ -s "$dest" ] && grep -q '^VERSION=' "$dest"; then
-        return 0
-      fi
-      [ "$i" -lt 3 ] && sleep 2
-    done
-    # API 限流或不可用时退回 raw
-    for i in 1 2; do
-      if curl -fsSL --connect-timeout 8 --max-time 25 -o "$dest" "$url" 2>/dev/null \
-        && [ -s "$dest" ] && grep -q '^VERSION=' "$dest"; then
-        return 0
-      fi
-      [ "$i" -lt 2 ] && sleep 2
-    done
-    return 1
+  # 失败时写入 LAST_SRC 供上层提示是哪个源成功/全部失败
+  local dest="$1" base url
+  LAST_SRC=""
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    return 2
   fi
-  if command -v wget >/dev/null 2>&1; then
-    for i in 1 2 3; do
-      if wget -q -O "$dest" --timeout=25 "$url" 2>/dev/null && [ -s "$dest" ]; then
-        return 0
-      fi
-      [ "$i" -lt 3 ] && sleep 2
-    done
-    return 1
+
+  # 1) 优先走 GitHub API：raw 的 CDN 有缓存，刚发版时可能还拿到上一版（踩过一次）
+  #    国内 API 也常不通，所以只试 1 次、超时压短，失败立刻转镜像
+  if command -v curl >/dev/null 2>&1 && [ -z "${CAKE_NO_API:-}" ]; then
+    rm -f "$dest"
+    if curl -fsSL --connect-timeout 6 --max-time 20 \
+      -H "Accept: application/vnd.github.raw" \
+      "https://api.github.com/repos/${UPGRADE_REPO}/contents/cake-fairshare.sh?ref=main" \
+      -o "$dest" 2>/dev/null && [ -s "$dest" ] && grep -q '^VERSION=' "$dest"; then
+      LAST_SRC="api.github.com"
+      return 0
+    fi
   fi
-  rc=2
-  return "$rc"
+
+  # 2) 依次尝试 raw 与各国内镜像，第一个成功即用
+  while IFS= read -r base; do
+    [ -n "$base" ] || continue
+    url="${base%/}/cake-fairshare.sh"
+    rm -f "$dest"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --connect-timeout 6 --max-time 30 -o "$dest" "$url" 2>/dev/null || true
+    else
+      wget -q -O "$dest" --timeout=30 "$url" 2>/dev/null || true
+    fi
+    if [ -s "$dest" ] && grep -q '^VERSION=' "$dest"; then
+      LAST_SRC="$base"
+      return 0
+    fi
+  done <<EOF
+$(upgrade_bases)
+EOF
+  return 1
 }
 
 sync_units() {
@@ -2808,9 +2833,12 @@ do_upgrade() {
       bad "系统里既没有 curl 也没有 wget，无法在线升级"
       dim "  装一个即可： apt install -y curl"
     else
-      bad "连不上 GitHub（可能被墙，或需要代理）"
-      dim "  换个网络再试，或手动升级："
-      dim "    bash <(curl -fsSL ${UPGRADE_BASE}/install.sh)"
+      bad "所有升级源都不通（GitHub 直连 + 6 个国内镜像全部失败）"
+      dim "  可能原因：本机完全无法出网 / 镜像临时故障 / 需要代理"
+      dim "  手动升级（直接走国内镜像）："
+      dim "    bash <(curl -fsSL https://gh-proxy.com/${UPGRADE_BASE}/install.sh)"
+      dim "  或用自建镜像："
+      dim "    CAKE_DL_BASE=https://你的镜像/cake bash <(curl -fsSL ...)/install.sh"
     fi
     logline "UPGRADE fail fetch rc=$rc"
     return 1
@@ -2822,6 +2850,8 @@ do_upgrade() {
     logline "UPGRADE fail no-version"
     return 1
   fi
+  # 让用户知道这次是从哪个源拿到的（国内镜像命中时很有用）
+  [ -n "${LAST_SRC:-}" ] && dim "  来源      ${LAST_SRC}"
   printf '%s\n' "$new"
 
   if ! ver_newer "$new" "$VERSION"; then
@@ -3377,7 +3407,7 @@ draw_menu() {
   say " 10) 采样日志与现场诊断"
   say " 11) 带宽健康报告（是否被限速，可给小白看）"
   say " 12) 立即测速并记录（马上跑，不等空闲）"
-  say " 13) 在线升级（检查并升级到 GitHub 最新版）"
+  say " 13) 在线升级（GitHub / 国内镜像自动回退）"
   say " 14) 卸载（停止整形并删除服务与配置）"
   say "  0) 退出"
   hr
