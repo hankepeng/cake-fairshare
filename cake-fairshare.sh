@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.26"
+VERSION="3.6.27"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -49,8 +49,22 @@ DATA_KEEP_DAYS=7
 TRAFFIC_STATE="/var/lib/cake-fairshare/traffic"
 # 直连下载复核用的测试文件：Ookla 多点都低时用它判断「真限速」还是「测速服务异常」
 PROBE_URL_DEF="http://cachefly.cachefly.net/50mb.test"
-# 国内机器改用直连探针：不走 Ookla，直接对国内镜像做 4 路并发下载/上传
-PROBE_URLS_DEF="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso https://mirror.sjtu.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso"
+# 国内机器改用直连探针：不走 Ookla，直接对国内镜像做多路并发下载/上传。
+# 选取原则（均为实测校准）：
+#   1. 必须是公网源——云厂商内网镜像（如腾讯 169.254.0.3）测的是内网带宽，
+#      不受平台公网限速约束，拿来当基线会严重高估，运行时还会自动剔除；
+#   2. 必须是「大文件」——ISO 约 2.6GB，跑满整个采样窗口不会被截断，
+#      ls-lR.gz 只有 30MB，百兆以上 1~2 秒就下完，会低估真实带宽；
+#   3. 多源全覆盖，任一源挂掉/被墙只丢一路，不影响整体。
+# 实测校准（广州腾讯轻量，2MB 取样实测可用性与速度）：
+#   北外 4.57MB/s > 华为云 3.87 > 上海交大 2.35 > 清华 2.19 > 中科大 0.24 > 南大 0.48
+#   注意：阿里云镜像不提供 ubuntu-releases ISO（返回 302），已剔除；
+#   它的 ls-lR.gz 虽然快（9.6MB/s）但只有 30MB，百兆以上会被截断，同样不用。
+PROBE_URLS_DEF="https://mirrors.bfsu.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso https://mirrors.huaweicloud.com/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso https://mirror.sjtu.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.3-live-server-amd64.iso"
+# 首轮结果低于「整形上限 × 该比例」时，认为可能被测速源限制，自动追加多轮复核
+PROBE_RETRY_PCT=85
+# 多轮复核的总轮数上限（首轮 + 追加轮）
+PROBE_MAX_ROUNDS=3
 
 if [ -t 1 ]; then
   R=$'\033[0m'; B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; RD=$'\033[31m'; C=$'\033[36m'; D=$'\033[2m'
@@ -2235,19 +2249,121 @@ http_probe_dl() {
   [ "$got" = "1" ]
 }
 
-probe_engine_dl() {
-  # 国内探针：按 PROBE_URLS 逐个跑 4 路并发下载，取最好的一次。
-  # 输出 "Mbps 命中的地址"；全部拉不到字节时返回 1（表示无法测量，不是 0）。
-  local urls="${PROBE_URLS:-$PROBE_URLS_DEF}" u best=0 best_url="" got=0 v
+probe_url_host() {
+  # 从 URL 中取出主机名：https://a.b/c/d -> a.b
+  local u="$1" h
+  h="${u#*://}"
+  h="${h%%/*}"
+  h="${h%%:*}"
+  printf '%s\n' "$h"
+}
+
+probe_host_internal() {
+  # 主机名解析到内网/保留地址时返回 0，表示不能当公网基线用。
+  # 背景：腾讯云等厂商的镜像域名会解析到 169.254.0.3 这类内网 VIP，
+  # 走内网网关，不受平台公网带宽限制，测出来的速度是内网带宽，会严重高估。
+  local h="$1" ip
+  [ -n "$h" ] || return 1
+  ip=$(getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}')
+  [ -n "$ip" ] || return 1
+  case "$ip" in
+    169.254.* | 10.* | 192.168.* | 127.* | \
+      172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 0 ;;
+  esac
+  return 1
+}
+
+probe_round_once() {
+  # 跑一轮：对每个可用源各做一次多路并发下载，取本轮最好值。
+  # 内网源直接跳过并统计，返回值用 "-" 占位保证字段位置稳定。
+  # 输出 "本轮最好Mbps 命中地址 有效源数 源总数 跳过数 跳过主机列表"
+  local urls="$1" u v h best=0 best_url="" ok=0 total=0 skipped=0 sh=""
   for u in $urls; do
+    total=$((total + 1))
+    h=$(probe_url_host "$u")
+    if probe_host_internal "$h"; then
+      skipped=$((skipped + 1))
+      sh="${sh}${sh:+,}$h"
+      continue
+    fi
     v=$(http_probe_dl "$u" 2>/dev/null)
     case "$v" in '' | *[!0-9.]*) v=0 ;; esac
-    awk -v a="$v" 'BEGIN{exit !(a > 0)}' && got=1
+    awk -v a="$v" 'BEGIN{exit !(a > 0)}' && ok=$((ok + 1))
     if awk -v a="$v" -v b="$best" 'BEGIN{exit !(a > b)}'; then
-      best="$v"; best_url="$u"
+      best="$v"
+      best_url="$u"
     fi
   done
-  printf '%s %s\n' "$best" "$best_url"
+  printf '%s %s %s %s %s %s\n' "$best" "${best_url:--}" "$ok" "$total" "$skipped" "${sh:--}"
+}
+
+probe_engine_dl() {
+  # 国内探针：多源 + 自适应多轮，综合判断真实下行能力。
+  # $1 = 当前整形上限(Mbps)，0 表示未知（未知时按「偏低就复核」处理）。
+  #
+  # 判定策略（这是本函数的核心，改之前请先读）：
+  #   ① 首轮跑全部可用源，取最好值；
+  #   ② 首轮已达上限 × PROBE_RETRY_PCT%（默认 85%）→ 说明测量已经触顶，
+  #      再多轮只会白烧流量，直接采信并返回；
+  #   ③ 首轮明显低于上限 → 可能是测速源自己慢，也可能是链路/平台真限速，
+  #      追加轮次复核，用多轮的最大值逼近真实容量（最好值最接近真实能力）；
+  #   ④ 一轮都没拿到字节 → 判定为「无法测量」，多轮再试一次后如实上报，
+  #      绝不当成「实测 0 Mbps」去误判线路故障；
+  #   ⑤ 内网源（169.254/10/172.16-31/192.168）一律跳过并单独报告，
+  #      避免把云厂商内网带宽误当成公网能力。
+  #
+  # 输出 "Mbps 命中地址 实际轮次 有效源数 跳过源数 跳过主机 判定"
+  #   判定 ∈ cap(已达上限) / low(稳定低于上限) / flaky(波动大) / nodata(测不到)
+  # 返回 1 表示无法测量（不是测得 0）。
+  local cap="${1:-0}" urls="${PROBE_URLS:-$PROBE_URLS_DEF}"
+  local round=0 best=0 best_url="-" got=0 verdict=""
+  local ok=0 skipped=0 shost="-" samples=""
+  local b2 u2 o2 t2 s2 h2 need_more=0
+  case "$cap" in '' | *[!0-9]*) cap=0 ;; esac
+  case "$PROBE_MAX_ROUNDS" in '' | *[!0-9]*) PROBE_MAX_ROUNDS=3 ;; esac
+  case "$PROBE_RETRY_PCT" in '' | *[!0-9]*) PROBE_RETRY_PCT=85 ;; esac
+
+  while [ "$round" -lt "$PROBE_MAX_ROUNDS" ]; do
+    round=$((round + 1))
+    read -r b2 u2 o2 t2 s2 h2 <<<"$(probe_round_once "$urls")"
+    case "$b2" in '' | *[!0-9.]*) b2=0 ;; esac
+    case "$o2" in '' | *[!0-9]*) o2=0 ;; esac
+    [ "$o2" -gt 0 ] 2>/dev/null && got=1
+    ok="$o2"
+    skipped="${s2:-0}"
+    shost="${h2:--}"
+    if [ "$u2" != "-" ] && awk -v a="$b2" -v b="$best" 'BEGIN{exit !(a > b)}'; then
+      best="$b2"
+      best_url="$u2"
+    fi
+    samples="${samples}${samples:+ }$b2"
+
+    if [ "$round" -eq 1 ]; then
+      if [ "$got" != "1" ]; then
+        need_more=1                      # 一个源都没通，必须复核
+      elif [ "$cap" -le 0 ]; then
+        need_more=1                      # 没有上限做参照，无法判断是否触顶，必须多轮
+      elif awk -v b="$b2" -v c="$cap" -v p="$PROBE_RETRY_PCT" \
+        'BEGIN{exit !(b < c * p / 100)}'; then
+        need_more=1                      # 没接近整形上限，可能被源限制
+      fi
+      [ "$need_more" = "1" ] || break    # 已经触顶，一轮足够
+    fi
+  done
+
+  # 综合判定：多轮的最大值逼近真实容量，最大/最小比反映稳定性。
+  # cap>0 才能谈「是否触顶」；cap=0（未做整形）只报实测值，不硬套低/高结论。
+  verdict=$(printf '%s\n' "$samples" | awk -v c="$cap" -v p="$PROBE_RETRY_PCT" '
+    { v[++n] = $1 + 0; if ($1 + 0 > mx) mx = $1 + 0; if (mn == "" || $1 + 0 < mn) mn = $1 + 0 }
+    END {
+      if (mx <= 0) { print "nodata"; exit }
+      if (c > 0 && mx >= c * p / 100) { print "cap"; exit }
+      if (n > 1 && mn > 0 && mx / mn >= 1.5) { print "flaky"; exit }
+      if (c > 0) { print "low"; exit }
+      print "ok"
+    }')
+
+  printf '%s %s %s %s %s %s %s\n' "$best" "$best_url" "$round" "$ok" "$skipped" "$shost" "$verdict"
   [ "$got" = "1" ]
 }
 
@@ -2277,13 +2393,23 @@ http_probe_ul() {
 probe_speedtest_record() {
   # 国内机器专用：不经过 Ookla，只用国内镜像直连测速并写历史记录。
   local dir="$1" ts f url="" dl="" ul="" judge="" base_dl=0 base_ul=0 res=""
-  say "  国内直连探针测速（不跑 Ookla，约 ${PROBE_SECS:-8} 秒）..."
-  res=$(probe_engine_dl 2>/dev/null)
-  read -r dl url <<<"$res"
+  local rounds=1 ok=0 skipped=0 shost="-" verdict="" cap=0
+  # 探针测的是「服务器下行」，对应入口整形上限，用它判断是否已经触顶
+  cap=$(unit_num "${RATE_INGRESS:-$RATE}")
+  case "$cap" in '' | *[!0-9]*) cap=0 ;; esac
+  say "  国内直连探针测速（多源，${PROBE_SECS:-8} 秒/轮，Ookla 已关闭）..."
+  res=$(probe_engine_dl "$cap" 2>/dev/null)
+  read -r dl url rounds ok skipped shost verdict <<<"$res"
   case "$dl" in '' | *[!0-9.]*) dl=0 ;; esac
+  [ "$url" = "-" ] && url=""
+  case "$rounds" in '' | *[!0-9]*) rounds=1 ;; esac
+  judge="$verdict"
+
   if awk -v a="$dl" 'BEGIN{exit !(a <= 0)}'; then
-    logline "SPEEDTEST fail engine=probe err=nodata"
-    bad "国内探针全部拉不到数据（检查 PROBE_URLS 或出网）"
+    logline "SPEEDTEST fail engine=probe err=nodata rounds=$rounds"
+    bad "国内探针全部拉不到数据（已试 ${rounds} 轮）：检查 PROBE_URLS、出网或 DNS"
+    [ "$skipped" -gt 0 ] 2>/dev/null && \
+      note "已跳过 ${skipped} 个内网镜像源（${shost}）——云厂商内网镜像测的是内网带宽，不能当公网基线"
     return 1
   fi
   if [ -n "${PROBE_UP_URL:-}" ]; then
@@ -2291,11 +2417,18 @@ probe_speedtest_record() {
     case "$ul" in '' | *[!0-9.]* | 0) ul="" ;; esac
   fi
 
+  # 判定说明：多轮复核后的「稳定低」才记低；已达上限或波动大都不算故障
   read -r base_dl _ <<<"$(probe_baseline "$dir")"
-  if awk -v d="$dl" -v b="$base_dl" 'BEGIN{exit !(b > 0 && d < b * 0.3)}'; then
+  if [ "$judge" = "cap" ]; then
+    note "探针实测 ${dl} Mbps，已达整形上限 ${cap} Mbps 的 ${PROBE_RETRY_PCT}% 以上，说明整形精确生效"
+  elif [ "$judge" = "flaky" ]; then
+    note "探针 ${rounds} 轮结果波动较大（最好 ${dl} Mbps），多为测速源或链路抖动，本次不记低"
+  elif [ "$judge" = "low" ] && \
+    awk -v d="$dl" -v b="$base_dl" 'BEGIN{exit !(b > 0 && d < b * 0.3)}'; then
     judge="confirmed-low"
-    note "探针实测 ${dl} Mbps，低于历史基准 ${base_dl} 的 30%，按线路偏低记录"
-  elif awk -v d="$dl" -v b="$base_dl" 'BEGIN{exit !(b > 0 && d < b * 0.7)}'; then
+    note "探针 ${rounds} 轮复核稳定在 ${dl} Mbps，低于历史基准 ${base_dl} 的 30%，按线路偏低记录"
+  elif [ "$judge" = "low" ] && \
+    awk -v d="$dl" -v b="$base_dl" 'BEGIN{exit !(b > 0 && d < b * 0.7)}'; then
     judge="mild"
   fi
 
@@ -2303,18 +2436,23 @@ probe_speedtest_record() {
   f="$dir/speedtest_${ts}.txt"
   {
     date '+%Y/%m/%d %H:%M'
-    printf '  国内直连探针（4 路并发，%s 秒，Ookla 已关闭）\n' "${PROBE_SECS:-8}"
+    printf '  国内直连探针（多源并发，%s 秒/轮，共 %s 轮，Ookla 已关闭）\n' \
+      "${PROBE_SECS:-8}" "$rounds"
     [ -n "$url" ] && printf '     Server: %s\n' "$url"
     printf '   Download:   %s Mbps\n' "$dl"
     [ -n "$ul" ] && printf '     Upload:   %s Mbps\n' "$ul"
-    [ -n "$judge" ] && printf '# judge=%s retested=0 probe=%s\n' "$judge" "$dl"
+    [ -n "$judge" ] && printf '# judge=%s retested=%s probe=%s\n' "$judge" "$((rounds - 1))" "$dl"
+    printf '# rounds=%s sources_ok=%s skipped_internal=%s verdict=%s cap=%s\n' \
+      "$rounds" "$ok" "$skipped" "${verdict:-na}" "$cap"
   } >"$f"
   find "$dir" -maxdepth 1 -name 'speedtest_*' -type f -mtime +$((DATA_KEEP_DAYS - 1)) \
     -delete 2>/dev/null
   ls -1t "$dir"/speedtest_* 2>/dev/null | tail -n +$((DATA_KEEP_DAYS * 24 + 1)) \
     | while read -r d; do rm -f "$d"; done
-  logline "SPEEDTEST ok engine=probe dl=$dl ul=${ul:-na} judge=${judge:-ok} file=$f"
-  ok "已记录：下行 ${dl} Mbps${ul:+ / 上行 ${ul} Mbps}（国内探针）"
+  logline "SPEEDTEST ok engine=probe dl=$dl ul=${ul:-na} judge=${judge:-ok} rounds=$rounds verdict=${verdict:-na} file=$f"
+  ok "已记录：下行 ${dl} Mbps${ul:+ / 上行 ${ul} Mbps}（国内探针，${rounds} 轮）"
+  [ "$skipped" -gt 0 ] 2>/dev/null && \
+    dim "  已跳过 ${skipped} 个内网镜像源：${shost}"
   return 0
 }
 
@@ -3154,7 +3292,15 @@ menu_speedtest_loc() {
         [ -n "${PROBE_URLS:-}" ] || PROBE_URLS="$PROBE_URLS_DEF"
         save_conf
         ok "已设为境内（国内镜像探针），测速地址："
-        for u in ${PROBE_URLS:-$PROBE_URLS_DEF}; do dim "  $u"; done
+        for u in ${PROBE_URLS:-$PROBE_URLS_DEF}; do
+          if probe_host_internal "$(probe_url_host "$u")"; then
+            dim "  $u"
+            dim "    ↑ 解析到内网地址，运行时自动跳过（内网带宽不代表公网能力）"
+          else
+            dim "  $u"
+          fi
+        done
+        dim "  策略：首轮未达整形上限 ${PROBE_RETRY_PCT}% 时自动追加轮次复核，最多 ${PROBE_MAX_ROUNDS} 轮"
         dim "  上行默认不测；需要的话在 $CONF 里填 PROBE_UP_URL（能接收 POST 的国内端点）"
         ;;
       2)
