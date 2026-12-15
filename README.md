@@ -60,6 +60,18 @@ tc qdisc replace dev ifb0 root cake bandwidth 95mbit dual-srchost
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/hankepeng/cake-fairshare/main/install.sh)
+
+> **国内服务器（GitHub 直连超时）用这条：**
+>
+> ```bash
+> bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hankepeng/cake-fairshare/main/install.sh)
+> ```
+>
+> 备用镜像：`ghfast.top`、`ghproxy.net`、`cdn.jsdelivr.net/gh/hankepeng/cake-fairshare@main`。
+> 脚本内置多源自动回退，装完后的「在线升级」同样会自动走镜像，无需配代理。
+> 自建镜像可用 `CAKE_DL_BASE=https://你的镜像/cake` 覆盖。
+
+
 ```
 
 带参数时：
