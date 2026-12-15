@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.24"
+VERSION="3.6.25"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -142,6 +142,7 @@ load_conf() {
   RATE_EGRESS=""; RATE_INGRESS=""
   CAKE_OPTS=""; CAKE_OPTS_INGRESS="$DEF_CAKE_OPTS_INGRESS"
   AUTO_TEST_IDLE_PCT="15"; AUTO_TEST_MAXWAIT="900"; AUTO_TEST_SERVER_ID=""
+  AUTO_TEST_INTERVAL_MIN="60"
   QUOTA_GB=""; PROBE_URL=""; QUOTA_MODE="both"
   SPEEDTEST_ENGINE=""; PROBE_URLS=""; PROBE_UP_URL=""
   # shellcheck disable=SC1090
@@ -172,6 +173,8 @@ save_conf() {
     printf '# 自动测速：空闲阈值（占上限百分比）与最长等待秒数\n'
     printf 'AUTO_TEST_IDLE_PCT="%s"\n' "${AUTO_TEST_IDLE_PCT:-15}"
     printf 'AUTO_TEST_MAXWAIT="%s"\n' "${AUTO_TEST_MAXWAIT:-900}"
+    printf '# 自动测速间隔（分钟，默认 60）\n'
+    printf 'AUTO_TEST_INTERVAL_MIN="%s"\n' "${AUTO_TEST_INTERVAL_MIN:-60}"
     printf '# 固定测速服务器 id（speedtest -L 查看）；留空则每次自动选最近的，\n'
     printf '# 填了才能让每次数据可比（自动选会换服务器，速度差异很大）\n'
     printf 'AUTO_TEST_SERVER_ID="%s"\n' "${AUTO_TEST_SERVER_ID:-}"
@@ -1847,7 +1850,7 @@ health_report() {
   hr
   if [ "${ST_RECORDS:-0}" -lt 5 ]; then
     note "测速记录只有 ${ST_RECORDS:-0} 条，样本不足，暂不判定是否被限速"
-    dim "  开启自动测速（菜单 10 → 9，每 4 小时一次）或手动多测几次后再看"
+    dim "  开启自动测速（菜单 12 → 2 → 1）或手动多测几次后再看"
   elif [ "${ST_ALERTS:-0}" -eq 0 ]; then
     if [ "${ST_PEAK_LOWS:-0}" -gt 0 ]; then
       ok "平峰测速正常；${ST_PEAK_LOWS} 次高峰（19:00~01:00）偏低属常见波动"
@@ -2145,7 +2148,7 @@ iface_rate_mbps() {
 }
 
 hour_has_record() {
-  # 本小时是否已有测速记录。定时器每 4 小时触发一次，
+  # 本小时是否已有测速记录。定时器按配置的间隔触发，
   # 这里保留按小时去重，防止手动重跑定时器时在同一小时内重复写记录。
   local dir="$1" cur f
   cur=$(date '+%Y%m%d_%H')
@@ -2331,7 +2334,7 @@ record_speedtest() {
     pct="${AUTO_TEST_IDLE_PCT:-15}"
     maxwait="${AUTO_TEST_MAXWAIT:-900}"
     case "$maxwait" in '' | *[!0-9]*) maxwait=900 ;; esac
-    # 上限 25 分钟：每 4 小时才触发一次，但别让等待无限拉长占住定时器
+    # 上限 25 分钟：别让等待无限拉长占住定时器（间隔很短时尤其要注意）
     [ "$maxwait" -le 1500 ] 2>/dev/null || maxwait=1500
     case "$pct" in '' | *[!0-9]*) pct=15 ;; esac
     [ "$pct" -le 100 ] 2>/dev/null || pct=100
@@ -2553,9 +2556,34 @@ record_speedtest() {
   dim "  文件：$f"
 }
 
+speedtest_timer_body() {
+  # 输出 [Timer] 段。$1=间隔分钟（默认 60）
+  # 能被 60 整除且 <60 → 按整点对齐（5/10/15/20/30 分）；=60 → 每小时整点；
+  # 其它值 → 用相对间隔（OnUnitActiveSec），因为 OnCalendar 表达不了非整除分钟
+  local n="${1:-60}"
+  printf '# INTERVAL=%smin\n' "$n"
+  if [ "$n" -eq 60 ]; then
+    printf 'OnCalendar=*-*-* *:00:00\n'
+  elif [ "$n" -lt 60 ] && [ $((60 % n)) -eq 0 ]; then
+    printf 'OnCalendar=*-*-* *:0/%s:00\n' "$n"
+  else
+    printf 'OnBootSec=3min\n'
+    printf 'OnUnitActiveSec=%smin\n' "$n"
+  fi
+  printf 'AccuracySec=10s\n'
+  printf 'Persistent=false\n'
+  printf 'Unit=cake-fairshare-speedtest.service\n'
+}
+
 install_speedtest_timer() {
   # $1=0 只写 unit、不启用（升级同步时用：用户没开过的功能不能替用户打开）
-  local do_enable="${1:-1}"
+  local do_enable="${1:-1}" n
+  # 不调 load_conf：那会把调用方的 RATE/IFACES 等重置掉，只读一个键就够了
+  n="${AUTO_TEST_INTERVAL_MIN:-}"
+  if [ -z "$n" ] && [ -r "$CONF" ]; then
+    n=$(sed -n 's/^AUTO_TEST_INTERVAL_MIN="\{0,1\}\([0-9][0-9]*\).*/\1/p' "$CONF" 2>/dev/null | head -n1)
+  fi
+  [ -n "$n" ] || n=60
   cat >"$SPEEDTEST_UNIT" <<'EOF'
 [Unit]
 Description=CAKE speedtest (waits for an idle link before running)
@@ -2571,22 +2599,25 @@ TimeoutStartSec=1800
 # 测速是后台任务，优先级压低，别跟转发抢 CPU
 Nice=10
 EOF
-  cat >"${SPEEDTEST_UNIT%.service}.timer" <<'EOF'
+  {
+    cat <<'EOF'
 [Unit]
-Description=Speedtest every 4 hours (00/04/08/12/16/20), runs only when the link is idle
+Description=CAKE auto speedtest (runs only when the link is idle)
 
 [Timer]
-OnCalendar=*-*-* 00/4:00:00
-AccuracySec=10s
-Persistent=false
-Unit=cake-fairshare-speedtest.service
+EOF
+    speedtest_timer_body "$n"
+    cat <<'EOF'
 
 [Install]
 WantedBy=timers.target
 EOF
+  } >"${SPEEDTEST_UNIT%.service}.timer"
   systemctl daemon-reload
   if [ "$do_enable" != "0" ]; then
-    systemctl enable --now cake-fairshare-speedtest.timer >/dev/null 2>&1
+    systemctl enable cake-fairshare-speedtest.timer >/dev/null 2>&1
+    # 间隔改了必须 restart，否则 systemd 还按旧排程走
+    systemctl restart cake-fairshare-speedtest.timer >/dev/null 2>&1
   fi
 }
 
@@ -2685,7 +2716,7 @@ sync_units() {
     # 只在"测速定时器本来就在运行"时同步模板；用 0 参数不启用，
     # 避免升级把用户没开的自动测速擅自打开（3.6.10 起默认就是关的）。
     if ! grep -qs 'Environment=HOME=' "$SPEEDTEST_UNIT" \
-      || ! grep -qs '00/4' "${SPEEDTEST_UNIT%.service}.timer"; then
+      || ! grep -qs '^# INTERVAL=' "${SPEEDTEST_UNIT%.service}.timer"; then
       if install_speedtest_timer 0 >/dev/null 2>&1; then changed="${changed} 自动测速模板"; fi
     fi
   fi
@@ -2978,8 +3009,7 @@ menu_log() {
   local act n
   say ""
   say "  采样日志：每分钟记录一次上行/下行实速与队列统计，用于事后判断是否被平台限速"
-  say "  自动测速：默认关闭。开启后每 4 小时检查一次（00/04/08/12/16/20 点），链路空闲才跑，"
-  say "            单次会消耗几十到几百 MB 流量（900M 机器约 800MB）"
+  say "  说明：测速（立即/自动/间隔/位置）已统一移到主菜单 12) 测速"
   hr
   say "  1) 开启每分钟采样"
   say "  2) 关闭采样"
@@ -2989,10 +3019,6 @@ menu_log() {
   say "  6) 开启每天 23:00 自动日报"
   say "  7) 关闭自动日报"
   say "  8) 查看日报"
-  say "  9) 开启自动测速（每 4 小时空闲时跑，忙则跳过）"
-  say " 10) 关闭自动测速"
-  say " 11) 立即测速一次（马上跑，不等空闲）"
-  say " 12) 切换测速引擎（当前：${SPEEDTEST_ENGINE:-ookla}）"
   read -rp "选择 [默认 1]: " act
   case "${act:-1}" in
     1)
@@ -3036,53 +3062,135 @@ menu_log() {
     8)
       show_daily
       ;;
-    9)
-      if [ "${SPEEDTEST_ENGINE:-ookla}" = "probe" ]; then
-        note "当前是国内直连探针模式，不需要固定 Ookla 测速点"
-      elif [ -z "${AUTO_TEST_SERVER_ID:-}" ]; then
-        note "首次开启：先跑 3 次测速固定测速点（约几十到几百 MB），之后数据才可比"
-        pick_speedtest_server || note "测速点自动固定失败，可稍后编辑 $CONF 指定 AUTO_TEST_SERVER_ID"
-      fi
-      if install_speedtest_timer; then
-        ok "已开启：每 4 小时检查一次（00/04/08/12/16/20 点），链路空闲才测速"
-        dim "  查看： systemctl list-timers cake-fairshare-speedtest.timer"
-        dim "  若整点链路正忙，最多等 $(( ${AUTO_TEST_MAXWAIT:-900} / 60 )) 分钟后跳过，不会跟用户抢带宽"
-      else
-        bad "开启失败，排查： systemctl status cake-fairshare-speedtest.timer"
-      fi
-      ;;
-    10)
-      systemctl disable --now cake-fairshare-speedtest.timer >/dev/null 2>&1
-      rm -f "${SPEEDTEST_UNIT%.service}.timer" "$SPEEDTEST_UNIT"
-      systemctl daemon-reload
-      ok "已关闭自动测速（历史文件保留）"
-      ;;
-    11)
-      record_speedtest now
-      ;;
-    12)
-      say "  1) ookla：Speedtest CLI，境外机器用（固定测速点，数据可比）"
-      say "  2) probe：国内直连探针，不跑 Ookla，用国内镜像 4 路并发下载"
-      read -rp "选择 [在当前 ${SPEEDTEST_ENGINE:-ookla} 上切换]: " eng
-      case "${eng:-}" in
-        1)
-          SPEEDTEST_ENGINE="ookla"
-          save_conf
-          ok "已切到 Ookla（首次测速会自动安装 speedtest CLI）"
-          ;;
-        2)
-          SPEEDTEST_ENGINE="probe"
-          [ -n "${PROBE_URLS:-}" ] || PROBE_URLS="$PROBE_URLS_DEF"
-          save_conf
-          ok "已切到国内直连探针，测速地址："
-          for u in ${PROBE_URLS:-$PROBE_URLS_DEF}; do dim "  $u"; done
-          dim "  上行默认不测；需要的话在 $CONF 里填 PROBE_UP_URL（能接收 POST 的国内端点）"
-          ;;
-        *) note "未改动" ;;
-      esac
-      ;;
   esac
   pause
+}
+
+# ---------------------------------------------------------------- 测速菜单 ----
+
+speedtest_loc_name() {
+  if [ "${SPEEDTEST_ENGINE:-ookla}" = "probe" ]; then printf '境内\n'; else printf '境外\n'; fi
+}
+
+auto_test_enabled() {
+  systemctl is-enabled cake-fairshare-speedtest.timer >/dev/null 2>&1
+}
+
+menu_speedtest_auto() {
+  local act n
+  while true; do
+    local en="已关闭"
+    auto_test_enabled && en="已开启"
+    hr
+    say "  ${B}自动测速${R}（当前：$en，间隔 ${AUTO_TEST_INTERVAL_MIN:-60} 分钟）"
+    hr
+    say "  1) 开启 / 关闭"
+    say "  2) 测速间隔（单位：分钟）"
+    say "  0) 返回"
+    read -rp "选择 [默认 1]: " act
+    case "${act:-1}" in
+      1)
+        if auto_test_enabled; then
+          systemctl disable --now cake-fairshare-speedtest.timer >/dev/null 2>&1
+          rm -f "${SPEEDTEST_UNIT%.service}.timer" "$SPEEDTEST_UNIT"
+          systemctl daemon-reload
+          ok "已关闭自动测速（历史记录保留）"
+        else
+          if [ "${SPEEDTEST_ENGINE:-ookla}" != "probe" ] && [ -z "${AUTO_TEST_SERVER_ID:-}" ]; then
+            note "首次开启：先跑 3 次测速固定测速点（约几十到几百 MB），之后数据才可比"
+            pick_speedtest_server || note "测速点自动固定失败，可稍后编辑 $CONF 指定 AUTO_TEST_SERVER_ID"
+          fi
+          if install_speedtest_timer; then
+            ok "已开启：每 ${AUTO_TEST_INTERVAL_MIN:-60} 分钟检查一次，链路空闲才测速"
+            dim "  查看： systemctl list-timers cake-fairshare-speedtest.timer"
+            dim "  若到时链路正忙，最多等 $(( ${AUTO_TEST_MAXWAIT:-900} / 60 )) 分钟后跳过"
+          else
+            bad "开启失败，排查： systemctl status cake-fairshare-speedtest.timer"
+          fi
+        fi
+        ;;
+      2)
+        read -rp "测速间隔（分钟，默认 60）: " n
+        n="${n:-60}"
+        case "$n" in
+          '' | *[!0-9]*) bad "请填纯数字（分钟）"; continue ;;
+        esac
+        if [ "$n" -lt 1 ]; then bad "最少 1 分钟"; continue; fi
+        if [ "$n" -gt 1440 ]; then bad "最多 1440 分钟（1 天）"; continue; fi
+        AUTO_TEST_INTERVAL_MIN="$n"
+        save_conf
+        if auto_test_enabled; then
+          install_speedtest_timer
+          ok "已设为 ${n} 分钟，定时器已按新间隔重排"
+        else
+          ok "已设为 ${n} 分钟（自动测速尚未开启，开启后生效）"
+        fi
+        dim "  配置项：$CONF  AUTO_TEST_INTERVAL_MIN=\"$n\""
+        if [ "$n" -lt 5 ]; then
+          dim "  注意：间隔小于 5 分钟会持续消耗流量，单次测速可能几百 MB，建议 ≥30 分钟"
+        fi
+        ;;
+      0 | "") return ;;
+      *) note "无效输入"; sleep 1 ;;
+    esac
+  done
+}
+
+menu_speedtest_loc() {
+  local act u
+  while true; do
+    local cur
+    cur=$(speedtest_loc_name)
+    hr
+    say "  ${B}位置设置${R}（当前：$cur）"
+    hr
+    say "  1) 境内 —— 用国内多个镜像并发测速（快、省流量，适合国内机器）"
+    say "  2) 境外 —— 用 Speedtest CLI 测速（固定测速点，跨天数据可比）"
+    say "  0) 返回"
+    read -rp "选择 [默认 1]: " act
+    case "${act:-1}" in
+      1)
+        SPEEDTEST_ENGINE="probe"
+        [ -n "${PROBE_URLS:-}" ] || PROBE_URLS="$PROBE_URLS_DEF"
+        save_conf
+        ok "已设为境内（国内镜像探针），测速地址："
+        for u in ${PROBE_URLS:-$PROBE_URLS_DEF}; do dim "  $u"; done
+        dim "  上行默认不测；需要的话在 $CONF 里填 PROBE_UP_URL（能接收 POST 的国内端点）"
+        ;;
+      2)
+        SPEEDTEST_ENGINE="ookla"
+        save_conf
+        ok "已设为境外（Speedtest CLI，首次测速会自动安装 speedtest 命令）"
+        ;;
+      0 | "") return ;;
+      *) note "无效输入"; sleep 1 ;;
+    esac
+  done
+}
+
+menu_speedtest() {
+  # 主菜单 12) 测速：立即测速 / 自动测速 / 位置设置
+  load_conf
+  local act en="未开启"
+  auto_test_enabled && en="已开启，每 ${AUTO_TEST_INTERVAL_MIN:-60} 分钟"
+  hr
+  say "  ${B}测速${R}"
+  hr
+  say "  位置      $(speedtest_loc_name)"
+  say "  自动测速  $en"
+  hr
+  say "  1) 立即测速"
+  say "  2) 自动测速"
+  say "  3) 位置设置"
+  say "  0) 返回"
+  read -rp "选择 [默认 1]: " act
+  case "${act:-1}" in
+    1) record_speedtest now; pause ;;
+    2) menu_speedtest_auto; pause ;;
+    3) menu_speedtest_loc; pause ;;
+    0 | "") return ;;
+    *) note "无效输入"; sleep 1 ;;
+  esac
 }
 
 # ---------------------------------------------------------------- 主菜单 ----
@@ -3406,7 +3514,7 @@ draw_menu() {
   say "  9) 高级：分方向微调 / cake 参数（一般不用动）"
   say " 10) 采样日志与现场诊断"
   say " 11) 带宽健康报告（是否被限速，可给小白看）"
-  say " 12) 立即测速并记录（马上跑，不等空闲）"
+  say " 12) 测速（立即 / 自动 / 间隔 / 位置）"
   say " 13) 在线升级（GitHub / 国内镜像自动回退）"
   say " 14) 卸载（停止整形并删除服务与配置）"
   say "  0) 退出"
@@ -3444,7 +3552,7 @@ main_menu() {
       9) menu_advanced ;;
       10) menu_log ;;
       11) health_report; pause ;;
-      12) record_speedtest now; pause ;;
+      12) menu_speedtest ;;
       13) do_upgrade; pause ;;
       14) do_uninstall; pause; exit 0 ;;
       0|q|Q) say ""; exit 0 ;;
@@ -3471,6 +3579,7 @@ cake-fairshare v${VERSION} — 按在线人数自动平分带宽
   cake-fairshare daily          生成一次日报（供 timer 调用）
   cake-fairshare speedtest      立即测速一次并记入历史
   cake-fairshare speedtest --auto   先等链路空闲再测（定时器用这个）
+  cake-fairshare interval [分钟]    设置/查看自动测速间隔（默认 60 分钟）
   cake-fairshare name [名称]    设置/查看节点名称
   cake-fairshare optimize [--yes]
                                 分析机器并一键套用推荐配置（最常用）
@@ -3522,6 +3631,36 @@ case "${1:-}" in
     shift
     require_root
     do_name "$@"
+    ;;
+  interval|testinterval)
+    shift
+    require_root
+    load_conf
+    case "${1:-}" in
+      "" )
+        printf '自动测速间隔：%s 分钟\n' "${AUTO_TEST_INTERVAL_MIN:-60}"
+        ;;
+      * )
+        case "$1" in
+          *[!0-9]*) bad "请填纯数字（分钟）"; exit 1 ;;
+        esac
+        if [ "$1" -lt 1 ] || [ "$1" -gt 1440 ]; then
+          bad "范围 1~1440 分钟"; exit 1
+        fi
+        AUTO_TEST_INTERVAL_MIN="$1"
+        save_conf
+        ok "已设为 $1 分钟"
+        if systemctl is-enabled cake-fairshare-speedtest.timer >/dev/null 2>&1; then
+          install_speedtest_timer
+          ok "定时器已按新间隔重排"
+        else
+          dim "  自动测速未开启，开启后生效"
+        fi
+        if [ "$1" -lt 5 ]; then
+          dim "  注意：间隔小于 5 分钟会持续消耗流量，建议 ≥30 分钟"
+        fi
+        ;;
+    esac
     ;;
   upgrade)
     shift
