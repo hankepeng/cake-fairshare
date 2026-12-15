@@ -2606,9 +2606,9 @@ upgrade_bases() {
     "$UPGRADE_BASE" \
     "https://gh-proxy.com/${UPGRADE_BASE}" \
     "https://ghfast.top/${UPGRADE_BASE}" \
+    "https://cdn.jsdelivr.net/gh/${UPGRADE_REPO}@main" \
     "https://ghproxy.net/${UPGRADE_BASE}" \
-    "https://raw.gitmirror.com/${UPGRADE_REPO}/main" \
-    "https://cdn.jsdelivr.net/gh/${UPGRADE_REPO}@main"
+    "https://raw.gitmirror.com/${UPGRADE_REPO}/main"
 }
 
 script_version_of() {
