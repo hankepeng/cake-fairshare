@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.27"
+VERSION="3.6.28"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -2161,15 +2161,18 @@ iface_rate_mbps() {
   }'
 }
 
-hour_has_record() {
-  # 本小时是否已有测速记录。定时器按配置的间隔触发，
-  # 这里保留按小时去重，防止手动重跑定时器时在同一小时内重复写记录。
-  local dir="$1" cur f
-  cur=$(date '+%Y%m%d_%H')
-  for f in "$dir"/speedtest_"$cur"*; do
-    [ -f "$f" ] && return 0
-  done
-  return 1
+recent_record() {
+  # 距上一次测速是否还不到配置的间隔（防手动重跑/定时器抖动写重复数据）。
+  # 旧实现按「本小时是否已有记录」去重，间隔小于 60 分钟时会把同一小时内
+  # 后面的轮次全部挡掉，20 分钟间隔实际只跑成了每小时一次。
+  local dir="$1" gap="${AUTO_TEST_INTERVAL_MIN:-60}" newest mt now
+  case "$gap" in '' | *[!0-9]*) gap=60 ;; esac
+  newest=$(ls -1t "$dir"/speedtest_* 2>/dev/null | head -1)
+  [ -n "$newest" ] || return 1
+  mt=$(stat -c %Y "$newest" 2>/dev/null) || return 1
+  now=$(date +%s)
+  # 取间隔的 70% 做门槛：允许定时器十几秒的误差，又能挡住立即重跑
+  [ $((now - mt)) -lt $((gap * 60 * 7 / 10)) ]
 }
 
 speedtest_baseline() {
@@ -2477,10 +2480,10 @@ record_speedtest() {
     case "$pct" in '' | *[!0-9]*) pct=15 ;; esac
     [ "$pct" -le 100 ] 2>/dev/null || pct=100
 
-    # 本小时已经测过就不再测（防同一小时内重复写记录）
-    if hour_has_record "$dir"; then
-      logline "SPEEDTEST skip already-done-this-hour"
-      say "  本小时已有测速记录，跳过"
+    # 距上次测速太近就不再测（按配置的间隔判断，短间隔不会被按小时误挡）
+    if recent_record "$dir"; then
+      logline "SPEEDTEST skip recent interval=${AUTO_TEST_INTERVAL_MIN:-60}min"
+      say "  距上次测速不足 $(( ${AUTO_TEST_INTERVAL_MIN:-60} * 7 / 10 )) 分钟，跳过"
       return 0
     fi
 
