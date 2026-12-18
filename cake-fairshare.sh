@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.29"
+VERSION="3.6.30"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -2838,6 +2838,70 @@ EOF
   return 1
 }
 
+# ---- 菜单启动时的版本检查：有新版就在菜单里提示 ----
+UPDATE_CACHE="${CONF_DIR}/update_check"
+UPDATE_TTL=21600      # 查到版本后 6 小时内不重复联网
+UPDATE_FAIL_TTL=1800  # 查不到（断网/镜像全挂）30 分钟内不重试
+
+latest_version_online() {
+  # 只取 VERSION 行；单个源限时 4 秒、最多试 3 个源，避免菜单启动卡顿
+  local out base n=0
+  if command -v curl >/dev/null 2>&1; then
+    if [ -z "${CAKE_NO_API:-}" ]; then
+      out=$(curl -fsSL --connect-timeout 2 --max-time 4 \
+        -H "Accept: application/vnd.github.raw" \
+        "https://api.github.com/repos/${UPGRADE_REPO}/contents/cake-fairshare.sh?ref=main" 2>/dev/null \
+        | sed -n 's/^VERSION="\{0,1\}\([0-9][0-9.]*\).*/\1/p' | head -n1)
+      [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+    fi
+    while IFS= read -r base; do
+      [ -n "$base" ] || continue
+      out=$(curl -fsSL --connect-timeout 2 --max-time 4 -r 0-8191 \
+        "${base%/}/cake-fairshare.sh" 2>/dev/null \
+        | sed -n 's/^VERSION="\{0,1\}\([0-9][0-9.]*\).*/\1/p' | head -n1)
+      [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+      n=$((n + 1))
+      [ "$n" -ge 3 ] && break
+    done <<EOF
+$(upgrade_bases)
+EOF
+  elif command -v wget >/dev/null 2>&1; then
+    out=$(wget -q -O - --timeout=4 "${UPGRADE_BASE}/cake-fairshare.sh" 2>/dev/null \
+      | sed -n 's/^VERSION="\{0,1\}\([0-9][0-9.]*\).*/\1/p' | head -n1)
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  fi
+  return 1
+}
+
+check_update_notice() {
+  # 进入菜单时调用一次，结果写入缓存并设置 UPDATE_AVAILABLE
+  UPDATE_AVAILABLE=""
+  [ -n "${CAKE_SKIP_UPDATE_CHECK:-}" ] && return 0
+  local ts ver now latest
+  now=$(date +%s)
+  if [ -r "$UPDATE_CACHE" ]; then
+    read -r ts ver <"$UPDATE_CACHE" 2>/dev/null || true
+    case "${ts:-}" in '' | *[!0-9]*) ts=0 ;; esac
+    if [ -n "${ver:-}" ] && [ "$ver" != "-" ] && [ $((now - ts)) -lt "$UPDATE_TTL" ]; then
+      ver_newer "$ver" "$VERSION" && UPDATE_AVAILABLE="$ver"
+      return 0
+    fi
+    if [ "${ver:-}" = "-" ] && [ $((now - ts)) -lt "$UPDATE_FAIL_TTL" ]; then
+      return 0
+    fi
+  fi
+  latest=$(latest_version_online 2>/dev/null) || latest=""
+  mkdir -p "$CONF_DIR" 2>/dev/null
+  if [ -n "$latest" ]; then
+    printf '%s %s\n' "$now" "$latest" >"${UPDATE_CACHE}.tmp" 2>/dev/null \
+      && mv "${UPDATE_CACHE}.tmp" "$UPDATE_CACHE" 2>/dev/null
+    ver_newer "$latest" "$VERSION" && UPDATE_AVAILABLE="$latest"
+  else
+    printf '%s -\n' "$now" >"${UPDATE_CACHE}.tmp" 2>/dev/null \
+      && mv "${UPDATE_CACHE}.tmp" "$UPDATE_CACHE" 2>/dev/null
+  fi
+}
+
 sync_units() {
   # 把已安装的 systemd unit 同步到当前脚本的模板。
   # 只补"缺关键行"的那些，不无脑重写——重写会重启服务，白抖一下。
@@ -3680,11 +3744,16 @@ draw_menu() {
     printf '  %b建议%b%s  → 选 2 一键补齐\n' "$Y" "$R" "$tips"
     hr
   fi
+  if [ -n "${UPDATE_AVAILABLE:-}" ]; then
+    printf '  %b发现新版本 v%s（当前 v%s）→ 选 13 在线升级%b\n' "$Y" "$UPDATE_AVAILABLE" "$VERSION" "$R"
+    hr
+  fi
 }
 
 main_menu() {
   require_root
   MENU_MODE=1
+  check_update_notice
   local choice
   while true; do
     draw_menu
