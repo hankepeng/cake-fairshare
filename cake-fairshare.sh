@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.32"
+VERSION="3.6.33"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -1536,7 +1536,7 @@ diagnose() {
 show_speedtest_history() {
   local dir="${SPEEDTEST_DIR:-/root/speedtest_history}"
   [ -d "$dir" ] || return 0
-  local files f ts dl ul maxdl maxul judge hh tag total tag_peak probe is_meas cutoff
+  local files f ts dl ul maxdl maxul judge hh tag total tag_peak probe is_meas is_over cutoff
   # 只展示最近 3 天（含今天）的记录；文件仍保留 DATA_KEEP_DAYS 天供基准统计
   cutoff=$(date -d '-2 days' '+%Y%m%d' 2>/dev/null) || cutoff=""
   files=$(ls -1 "$dir"/speedtest_* 2>/dev/null | awk -F/ -v c="$cutoff" '{
@@ -1562,8 +1562,9 @@ show_speedtest_history() {
     #   low-unverified（探针不可达，没法复核，不计入告警）
     judge=$(grep -m1 '^# judge=' "$f" 2>/dev/null | sed 's/^# judge=//; s/ .*//')
     probe=$(grep -m1 '^# judge=' "$f" 2>/dev/null | sed -n 's/.*probe=\([0-9][0-9.]*\).*/\1/p')
-    tag=""; is_meas=0; is_unver=0
+    tag=""; is_meas=0; is_unver=0; is_over=0
     case "$judge" in
+      over) tag="超过整形上限（整形可能未生效）"; is_over=1 ;;
       low-ookla) tag="测速服务异常（直连实测 ${probe:-?} Mbps）"; is_meas=1 ;;
       confirmed-low) tag="偏低（直连下载已确认）" ;;
       low-unverified) tag="无法复核（探针不可达）"; is_unver=1 ;;
@@ -1594,6 +1595,9 @@ show_speedtest_history() {
         # 探针不可达：既不能证明异常，也不能证明正常，单独计数且不计入告警
         ST_UNVER=$((ST_UNVER + 1))
         printf '    %-18s 下行 %7s   上行 %7s Mbps   %b%s%b\n' "$ts" "$dl" "${ul:-?}" "$D" "$tag" "$R"
+      elif [ "$is_over" = "1" ]; then
+        ST_ALERTS=$((ST_ALERTS + 1))
+        printf '    %-18s 下行 %7s   上行 %7s Mbps   %b%s%b\n' "$ts" "$dl" "${ul:-?}" "$RD" "$tag" "$R"
       elif [ "$tag_peak" = "1" ]; then
         tag="高峰偏低（常见波动）"
         ST_PEAK_LOWS=$((ST_PEAK_LOWS + 1))
@@ -1740,9 +1744,12 @@ health_report() {
     return 1
   fi
 
-  local cap_e cap_i n sf cutoff
+  local cap_e cap_i n sf cutoff ifc qdisc_now
   cap_e=$(unit_num "${RATE_EGRESS:-$RATE}")
   cap_i=$(unit_num "${RATE_INGRESS:-$RATE}")
+  ifc=$(printf '%s' "$IFACES" | awk '{print $1}')
+  [ -n "$ifc" ] || ifc=$(primary_iface)
+  qdisc_now=$(root_qdisc "$ifc")
   # 只统计最近 DATA_KEEP_DAYS 天（含今天）。日志本身也按这个窗口裁剪，
   # 这里再筛一次，保证刚裁剪前后、以及手工导入的旧数据不会混进报告。
   cutoff=$(date -d "-$((DATA_KEEP_DAYS - 1)) days" '+%F' 2>/dev/null)
@@ -1769,6 +1776,11 @@ health_report() {
   fi
   hr
   printf '  整形上限：下行 %s Mbps / 上行 %s Mbps\n' "$cap_e" "$cap_i"
+  if [ "$qdisc_now" = "cake" ] || [ "$qdisc_now" = "cake_mq" ]; then
+    printf '  整形状态：cake 已生效（%s）\n' "$ifc"
+  else
+    printf '  整形状态：%b未生效%b（%s 根队列是 %s，不是 cake）\n' "$RD" "$R" "$ifc" "${qdisc_now:-?}"
+  fi
   printf '  采样样本：%s 条（近 %s 天，每分钟 1 条）\n' "$n" "$DATA_KEEP_DAYS"
   hr
 
@@ -2201,6 +2213,8 @@ probe_baseline() {
   local dir="$1" f dl max=0 n=0
   for f in $(ls -1t "$dir"/speedtest_* 2>/dev/null | head -60); do
     grep -q '国内直连探针' "$f" 2>/dev/null || continue
+    # 整形没生效时的异常高值不能当基准，否则会把正常测速全判成偏低
+    grep -q '^# judge=over' "$f" 2>/dev/null && continue
     dl=$(grep -m1 'Download:' "$f" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)?' | head -1)
     [ -n "$dl" ] || continue
     n=$((n + 1))
@@ -2322,7 +2336,7 @@ probe_engine_dl() {
   #      避免把云厂商内网带宽误当成公网能力。
   #
   # 输出 "Mbps 命中地址 实际轮次 有效源数 跳过源数 跳过主机 判定"
-  #   判定 ∈ cap(已达上限) / low(稳定低于上限) / flaky(波动大) / nodata(测不到)
+  #   判定 ∈ cap(已达上限) / over(超过上限，整形未生效) / low(稳定低于上限) / flaky(波动大) / nodata(测不到)
   # 返回 1 表示无法测量（不是测得 0）。
   local cap="${1:-0}" urls="${PROBE_URLS:-$PROBE_URLS_DEF}"
   local round=0 best=0 best_url="-" got=0 verdict=""
@@ -2366,6 +2380,8 @@ probe_engine_dl() {
     { v[++n] = $1 + 0; if ($1 + 0 > mx) mx = $1 + 0; if (mn == "" || $1 + 0 < mn) mn = $1 + 0 }
     END {
       if (mx <= 0) { print "nodata"; exit }
+      # 超过整形上限 15% 以上：不是"触顶"，而是整形根本没生效（或测速源异常）
+      if (c > 0 && mx > c * 1.15) { print "over"; exit }
       if (c > 0 && mx >= c * p / 100) { print "cap"; exit }
       if (n > 1 && mn > 0 && mx / mn >= 1.5) { print "flaky"; exit }
       if (c > 0) { print "low"; exit }
@@ -2402,7 +2418,8 @@ http_probe_ul() {
 probe_speedtest_record() {
   # 国内机器专用：不经过 Ookla，只用国内镜像直连测速并写历史记录。
   local dir="$1" ts f url="" dl="" ul="" judge="" base_dl=0 base_ul=0 res=""
-  local rounds=1 ok=0 skipped=0 shost="-" verdict="" cap=0
+  local rounds=1 ok=0 skipped=0 shost="-" verdict="" cap=0 ifc=""
+  ifc=$(printf '%s' "$IFACES" | awk '{print $1}')
   # 探针测的是「服务器下行」，对应入口整形上限，用它判断是否已经触顶
   cap=$(unit_num "${RATE_INGRESS:-$RATE}")
   case "$cap" in '' | *[!0-9]*) cap=0 ;; esac
@@ -2428,7 +2445,10 @@ probe_speedtest_record() {
 
   # 判定说明：多轮复核后的「稳定低」才记低；已达上限或波动大都不算故障
   read -r base_dl _ <<<"$(probe_baseline "$dir")"
-  if [ "$judge" = "cap" ]; then
+  if [ "$judge" = "over" ]; then
+    bad "探针实测 ${dl} Mbps 超过整形上限 ${cap} Mbps 的 115%，整形可能未生效（检查：tc qdisc show dev ${ifc:-网卡}）"
+    logline "SPEEDTEST warn shaping-over dl=$dl cap=$cap iface=${ifc:-?}"
+  elif [ "$judge" = "cap" ]; then
     note "探针实测 ${dl} Mbps，已达整形上限 ${cap} Mbps 的 ${PROBE_RETRY_PCT}% 以上，说明整形精确生效"
   elif [ "$judge" = "flaky" ]; then
     note "探针 ${rounds} 轮结果波动较大（最好 ${dl} Mbps），多为测速源或链路抖动，本次不记低"
@@ -2470,12 +2490,17 @@ record_speedtest() {
   # $1 = auto 时先等链路空闲，避免在晚高峰跟用户抢带宽。
   load_conf
   require_root
-  local bin mode="${1:-now}" ifc dir ts f out dl ul waited=0 pct maxwait mb_in mb_out cap_e cap_i d
+  local bin mode="${1:-now}" ifc dir ts f out dl ul waited=0 pct maxwait mb_in mb_out cap_e cap_i d qdisc_now
   local base_dl=0 base_ul=0 judge="" retested=0 tmp_out best_dl best_ul best_out best_score ref_score sid sid_used d u d_score probe="" alt_id="" prc=0 res=""
   ifc=$(printf '%s' "$IFACES" | awk '{print $1}')
   [ -n "$ifc" ] || ifc=$(primary_iface)
   dir="${SPEEDTEST_DIR:-$SPEEDTEST_DIR_DEF}"
   mkdir -p "$dir" 2>/dev/null
+  qdisc_now=$(root_qdisc "$ifc")
+  if [ -n "$ifc" ] && [ "$qdisc_now" != "cake" ] && [ "$qdisc_now" != "cake_mq" ]; then
+    note "警告：$ifc 当前根队列是 ${qdisc_now:-?}，cake 整形未生效，本次测速反映的是未整形带宽"
+    logline "SPEEDTEST warn shaping-inactive iface=$ifc qdisc=${qdisc_now:-?}"
+  fi
 
   if [ "$mode" = "auto" ]; then
     pct="${AUTO_TEST_IDLE_PCT:-15}"
