@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.7.0 — 2026-12-25
+
+### 新增：主菜单 14) 流量统计 / IP 管理
+
+- **按客户端 IP 流量排行**：每分钟采样一次每个客户端 IP 的下载/上传字节与连接数，可按时间段汇总（默认当天 00:00 到现在，可输入日期/时间或 `all` 看全部保留数据）。节点机走 `ss` 按监听端口统计，纯 DNAT 中转机走 `conntrack` 计数。
+- **流量去向（目标 IP / 域名）**：采样代理进程（XrayR/Xray/v2ray/sing-box 等）出站连接，按目标 IP 汇总下载/上传；配合反向解析 PTR + 常见服务识别（YouTube/Google/X/Twitter/Facebook/Instagram/TikTok/Telegram/Netflix/OpenAI/GitHub/Cloudflare 等）显示去向域名/服务。中转机只能看到上游节点，最终目标需在出口节点查看。
+- **封禁 IP / IP 段**：新增独立 iptables 链 `CAKE_GUARD`（挂到 INPUT/FORWARD），规则保存在 `/etc/cake-fairshare/ip_guard.conf`，支持增删与列表查看；`apply` 时自动重建，卸载时清理。
+- **按 IP 轻量限速**：基于 iptables `hashlimit`（每秒新建 TCP 连接数）+ `connlimit`（最大并发连接数），按源 IP 生效，不改现有 cake 队列结构。
+- 新增每分钟采样服务 `cake-fairshare-flow.timer`（数据保存在 `/var/lib/cake-fairshare/flow`，保留 7 天），菜单内可开关；首次查询会提示并自动开启。
+- 新增 CLI：`cake-fairshare flow-sample`、`cake-fairshare flow-report [clients|dests]`。
+
 ## v3.6.33 — 2026-12-24
 
 ### 修复

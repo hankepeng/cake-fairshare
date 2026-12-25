@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.6.33"
+VERSION="3.7.0"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -47,6 +47,11 @@ SPEEDTEST_DIR_DEF="/root/speedtest_history"
 DATA_KEEP_DAYS=7
 # 采样被裁短后，本月流量不能再靠日志重算，这里单独累计（月流量计费提醒要用）
 TRAFFIC_STATE="/var/lib/cake-fairshare/traffic"
+# 流量统计与 IP 管理：每分钟采样一次按客户端/目标 IP 的流量增量
+FLOW_DIR="/var/lib/cake-fairshare/flow"
+FLOW_UNIT="/etc/systemd/system/cake-fairshare-flow.service"
+GUARD_CONF="${CONF_DIR}/ip_guard.conf"
+GUARD_CHAIN="CAKE_GUARD"
 # 直连下载复核用的测试文件：Ookla 多点都低时用它判断「真限速」还是「测速服务异常」
 PROBE_URL_DEF="http://cachefly.cachefly.net/50mb.test"
 # 国内机器改用直连探针：不走 Ookla，直接对国内镜像做多路并发下载/上传。
@@ -521,6 +526,9 @@ do_apply() {
     apply_one "$ifc" "$RATE" "$MODE" || rc=1
   done
   logline "APPLY ifaces=[$IFACES] rate=$RATE mode=$MODE rc=$rc"
+  if guard_conf_has_rules; then
+    guard_sync >/dev/null 2>&1 || true
+  fi
   return "$rc"
 }
 
@@ -862,6 +870,585 @@ monitor() {
   done
   trap - INT
   say ""
+}
+
+# --------------------------------------------------- 流量统计 / IP 管理 ----
+# 采样数据按天存放，行格式（TAB 分隔）：
+#   clients_YYYYMMDD.tsv   HH:MM  客户端IP  下行字节  上行字节  连接数
+#   dests_YYYYMMDD.tsv     HH:MM  目标IP    下行字节  上行字节
+# 默认统计区间是当天 00:00 到现在，也可以输入日期/时间或 all 看全部保留数据。
+
+flow_listen_ports() {
+  ss -Hltn 2>/dev/null | awk '{print $4}' | sed -E 's/.*://' | grep -vx '22' | sort -u | tr '\n' ','
+}
+
+flow_client_snapshot() {
+  # 输出 "客户端IP 下行字节 上行字节 连接数"
+  # 有本机监听端口（XrayR / realm 等）时用 ss 按端口统计；纯 DNAT 中转机退化为 conntrack。
+  local lp
+  lp=$(flow_listen_ports)
+  if [ -n "$lp" ]; then
+    client_snapshot "$lp"
+  else
+    flow_ct_snapshot
+  fi
+}
+
+flow_ct_snapshot() {
+  # 纯 iptables DNAT 中转机：用户连接在内核转发、没有本地 socket，只能读 conntrack 计数
+  [ -r /proc/net/nf_conntrack ] || return 1
+  local localips
+  localips=$(ip -o -4 addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' '|' | sed 's/|$//')
+  awk -v lre="^(${localips:-127.0.0.1})$" '
+    /^ipv4/ && ($3 == "tcp" || $3 == "udp") {
+      nb = 0; ns = 0; src = ""; dp = ""; b1 = 0; b2 = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^src=/ && ns == 0) { ns = 1; src = substr($i, 5) }
+        if ($i ~ /^dport=/ && dp == "") { dp = substr($i, 7) }
+        if ($i ~ /^bytes=/) { nb++; v = substr($i, 7) + 0; if (nb == 1) b1 = v; else if (nb == 2) b2 = v }
+      }
+      if (src == "" || dp == "22" || nb < 2) next
+      if (src ~ lre) next
+      D[src] += b2; U[src] += b1; C[src]++
+    }
+    END { for (k in C) printf "%s %d %d %d\n", k, D[k], U[k], C[k] }
+  ' /proc/net/nf_conntrack
+}
+
+flow_dest_snapshot() {
+  # 节点机：统计代理进程（XrayR / v2ray / sing-box 等）出站连接到各目标 IP 的字节
+  # 输出 "目标IP 下行字节 上行字节"（下行=从目标站收到，上行=发往目标站）
+  local lp
+  lp=$(flow_listen_ports)
+  ss -Htnip state established 2>/dev/null | awk -v lp=",$lp" '
+    NF >= 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /:[0-9]+$/ && $4 ~ /:[0-9]+$/ {
+      port = $3; sub(/^.*:/, "", port)
+      ip = $4
+      if (ip ~ /^\[/) { sub(/^\[/, "", ip); sub(/\]:[0-9]+$/, "", ip) }
+      else { sub(/:[0-9]+$/, "", ip); sub(/^::ffff:/, "", ip) }
+      cur = ""
+      if ($0 ~ /users:/ && $0 ~ /"(XrayR|Xray|xray|v2ray|v2raya|sing-box|hysteria|mihomo|clash)"/) {
+        if (index(lp, "," port ",") == 0 && ip !~ /^(127\.|::1|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) cur = ip
+      }
+      next
+    }
+    cur != "" && /bytes_sent:|bytes_received:/ {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^bytes_sent:/) { v = $i; sub(/^bytes_sent:/, "", v); S[cur] += v + 0 }
+        else if ($i ~ /^bytes_received:/) { v = $i; sub(/^bytes_received:/, "", v); R[cur] += v + 0 }
+      }
+    }
+    END { for (k in S) printf "%s %d %d\n", k, R[k], S[k] }
+  '
+}
+
+flow_sample_once() {
+  # 每分钟跑一次：把与上次采样的差值写入当天文件，首次只建立基线
+  require_root
+  mkdir -p "$FLOW_DIR" 2>/dev/null || return 0
+  local day hm cstate dstate snap
+  day=$(date '+%Y%m%d'); hm=$(date '+%H:%M')
+  cstate="$FLOW_DIR/state_clients"
+  dstate="$FLOW_DIR/state_dests"
+
+  snap=$(flow_client_snapshot 2>/dev/null)
+  if [ -n "$snap" ]; then
+    if [ -r "$cstate" ]; then
+      printf '%s\n' "$snap" | awk -v hm="$hm" '
+        FNR == NR { p[$1] = $2 " " $3; next }
+        {
+          ip = $1; d = $2 + 0; u = $3 + 0; c = $4 + 0
+          old = (ip in p) ? p[ip] : ""
+          if (old == "") { dd = d; du = u }
+          else {
+            split(old, a, " "); dd = d - a[1]; du = u - a[2]
+            if (dd < 0) dd = 0; if (du < 0) du = 0
+          }
+          if (dd > 0 || du > 0) printf "%s\t%s\t%d\t%d\t%d\n", hm, ip, dd, du, c
+        }' "$cstate" <(printf '%s\n' "$snap") >>"$FLOW_DIR/clients_${day}.tsv"
+    fi
+    printf '%s\n' "$snap" >"${cstate}.tmp" && mv "${cstate}.tmp" "$cstate"
+  fi
+
+  snap=$(flow_dest_snapshot 2>/dev/null)
+  if [ -n "$snap" ]; then
+    if [ -r "$dstate" ]; then
+      printf '%s\n' "$snap" | awk -v hm="$hm" '
+        FNR == NR { p[$1] = $2 " " $3; next }
+        {
+          ip = $1; d = $2 + 0; u = $3 + 0
+          old = (ip in p) ? p[ip] : ""
+          if (old == "") { dd = d; du = u }
+          else {
+            split(old, a, " "); dd = d - a[1]; du = u - a[2]
+            if (dd < 0) dd = 0; if (du < 0) du = 0
+          }
+          if (dd > 0 || du > 0) printf "%s\t%s\t%d\t%d\n", hm, ip, dd, du
+        }' "$dstate" <(printf '%s\n' "$snap") >>"$FLOW_DIR/dests_${day}.tsv"
+    fi
+    printf '%s\n' "$snap" >"${dstate}.tmp" && mv "${dstate}.tmp" "$dstate"
+  fi
+
+  find "$FLOW_DIR" -maxdepth 1 -type f -name 'clients_*.tsv' -mtime +$((DATA_KEEP_DAYS - 1)) -delete 2>/dev/null
+  find "$FLOW_DIR" -maxdepth 1 -type f -name 'dests_*.tsv' -mtime +$((DATA_KEEP_DAYS - 1)) -delete 2>/dev/null
+  return 0
+}
+
+install_flow_timer() {
+  cat >"$FLOW_UNIT" <<'EOF'
+[Unit]
+Description=Sample CAKE per-IP and destination traffic
+After=cake-fairshare.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cake-fairshare flow-sample
+EOF
+  cat >"${FLOW_UNIT%.service}.timer" <<'EOF'
+[Unit]
+Description=Sample per-IP traffic every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Unit=cake-fairshare-flow.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now cake-fairshare-flow.timer >/dev/null 2>&1
+  systemctl try-restart cake-fairshare-flow.timer >/dev/null 2>&1
+  # 纯 DNAT 中转机需要 conntrack 计数，能开就开
+  if [ -w /proc/sys/net/netfilter/nf_conntrack_acct ]; then
+    local SYSCTL
+    SYSCTL=$(command -v sysctl 2>/dev/null || echo /usr/sbin/sysctl)
+    [ -x "$SYSCTL" ] && "$SYSCTL" -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
+    echo 'net.netfilter.nf_conntrack_acct=1' >/etc/sysctl.d/99-cake-flow.conf 2>/dev/null || true
+  fi
+}
+
+flow_short_ip() {
+  local s="$1" w="${2:-16}"
+  if [ "${#s}" -le "$w" ]; then printf '%s' "$s"; else printf '%s..' "${s:0:$((w - 2))}"; fi
+}
+
+flow_fmt_bytes() {
+  awk -v b="${1:-0}" 'BEGIN{
+    if (b >= 1073741824) printf "%.2f GB", b/1073741824
+    else if (b >= 1048576) printf "%.1f MB", b/1048576
+    else if (b >= 1024) printf "%.0f KB", b/1024
+    else printf "%d B", b
+  }'
+}
+
+flow_domain_of() {
+  local ip="$1" cache="$FLOW_DIR/dns_cache.tsv" host=""
+  if [ -r "$cache" ]; then
+    host=$(awk -F'\t' -v ip="$ip" '$1 == ip { print $2; exit }' "$cache")
+    if [ -n "$host" ]; then printf '%s\n' "$host"; return 0; fi
+  fi
+  host=$(getent hosts "$ip" 2>/dev/null | awk 'NR == 1 { print $2 }')
+  [ -n "$host" ] || host="-"
+  printf '%s\t%s\n' "$ip" "$host" >>"$cache" 2>/dev/null
+  printf '%s\n' "$host"
+}
+
+flow_service_label() {
+  local h="$1"
+  [ -n "$h" ] && [ "$h" != "-" ] || { printf '未知'; return 0; }
+  h=$(printf '%s' "$h" | tr 'A-Z' 'a-z')
+  # shellcheck disable=SC2221,SC2222
+  case "$h" in
+    *googlevideo.com* | *youtube.com* | *ytimg.com* | *youtu.be*) printf 'YouTube' ;;
+    *1e100.net* | *google.com* | *googleapis.com* | *gstatic.com* | *googleusercontent.com* | *ggpht.com* | *gvt1.com*) printf 'Google' ;;
+    *twimg.com* | *twitter.com* | *x.com* | *t.co*) printf 'X/Twitter' ;;
+    *fbcdn.net* | *facebook.com* | *instagram.com* | *cdninstagram.com*) printf 'Facebook/Instagram' ;;
+    *tiktokcdn.com* | *tiktokv.com* | *tiktok.com* | *byteoversea.com* | *ibytedtos.com*) printf 'TikTok' ;;
+    *telegram.org* | *t.me* | *telesco.pe* | *cdn-telegram.org*) printf 'Telegram' ;;
+    *nflxvideo.net* | *netflix.com* | *nflximg.net*) printf 'Netflix' ;;
+    *whatsapp.net* | *whatsapp.com*) printf 'WhatsApp' ;;
+    *github.com* | *githubusercontent.com*) printf 'GitHub' ;;
+    *openai.com* | *oaistatic.com* | *oaiusercontent.com* | *chatgpt.com*) printf 'OpenAI/ChatGPT' ;;
+    *cloudflare.com* | *cloudflare-dns.com* | *cloudflare.net*) printf 'Cloudflare' ;;
+    *apple.com* | *icloud.com* | *mzstatic.com* | *cdn-apple.com*) printf 'Apple' ;;
+    *microsoft.com* | *live.com* | *msn.com* | *office.com* | *windows.net*) printf 'Microsoft' ;;
+    *discord.com* | *discordapp.com* | *discord.gg*) printf 'Discord' ;;
+    *spotify.com* | *scdn.co*) printf 'Spotify' ;;
+    *twitch.tv* | *ttvnw.net*) printf 'Twitch' ;;
+    *bilibili.com* | *hdslb.com*) printf 'Bilibili' ;;
+    *qq.com* | *qpic.cn* | *gtimg.cn*) printf 'Tencent/QQ' ;;
+    *aliyun.com* | *alicdn.com* | *taobao.com* | *tmall.com*) printf 'Alibaba' ;;
+    *amazonaws.com* | *cloudfront.net*) printf 'AWS/CloudFront' ;;
+    *) printf '%s' "$h" ;;
+  esac
+}
+
+flow_ip_hint() {
+  # PTR 查不到时的兜底：常见大厂/ CDN 的 IP 段归属
+  local ip="$1"
+  case "$ip" in
+    2a04:4e4* | 2a04:4e5* | 2a04:4e6*) printf 'Fastly'; return 0 ;;
+    2606:4700:* | 2803:f800:* | 2400:cb00:* | 2a06:98c0:*) printf 'Cloudflare'; return 0 ;;
+    2607:f8b0:* | 2a00:1450:* | 2404:6800:* | 2001:4860:*) printf 'Google'; return 0 ;;
+    *:*) return 0 ;;
+  esac
+  awk -v ip="$ip" '
+    function toint(s, a) { split(s, a, "."); return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4] }
+    BEGIN {
+    list = "142.250.0.0/15:Google/YouTube," \
+           "172.217.0.0/16:Google," \
+           "216.58.192.0/19:Google," \
+           "74.125.0.0/16:Google," \
+           "173.194.0.0/16:Google," \
+           "209.85.128.0/17:Google," \
+           "216.239.32.0/19:Google," \
+           "64.233.160.0/19:Google," \
+           "108.177.0.0/17:Google," \
+           "172.64.0.0/13:Cloudflare," \
+           "104.16.0.0/13:Cloudflare," \
+           "162.158.0.0/15:Cloudflare," \
+           "151.101.0.0/16:Fastly," \
+           "199.232.0.0/16:Fastly," \
+           "140.248.0.0/16:Fastly," \
+           "23.235.32.0/20:Fastly," \
+           "104.244.42.0/24:X/Twitter," \
+           "199.16.156.0/22:X/Twitter," \
+           "199.59.148.0/22:X/Twitter," \
+           "31.13.64.0/18:Facebook," \
+           "157.240.0.0/16:Facebook," \
+           "69.171.224.0/19:Facebook," \
+           "66.220.144.0/20:Facebook," \
+           "149.154.160.0/20:Telegram," \
+           "91.108.4.0/22:Telegram," \
+           "91.108.56.0/22:Telegram," \
+           "185.89.218.0/23:Telegram"
+    x = toint(ip); n = split(list, L, ",")
+    for (i = 1; i <= n; i++) {
+      split(L[i], p, ":"); split(p[1], c, "/")
+      pre = c[2] + 0; sz = 2 ^ (32 - pre); base = toint(c[1])
+      if (int(x / sz) == int(base / sz)) { print p[2]; exit }
+    }
+  }'
+}
+
+flow_report_prompt_range() {
+  local def_from def_to s e sk ek
+  def_from=$(date '+%F 00:00')
+  def_to=$(date '+%F %H:%M')
+  say ""
+  say "  统计时间段（默认：今天 00:00 到现在；输入日期或 '日期 时间'，输入 all 表示全部保留数据）"
+  read -rp "  开始时间 [${def_from}]: " s
+  read -rp "  结束时间 [${def_to}]: " e
+  if [ "$s" = "all" ] || [ "$e" = "all" ]; then
+    FLOW_START_KEY="0"; FLOW_END_KEY="999999999999"; FLOW_RANGE_DESC="全部保留记录"
+    return 0
+  fi
+  s="${s:-$def_from}"; e="${e:-$def_to}"
+  case "$s" in *" "*) ;; *) s="$s 00:00" ;; esac
+  case "$e" in *" "*) ;; *) e="$e 23:59" ;; esac
+  sk=$(date -d "$s" '+%Y%m%d%H%M' 2>/dev/null) || { bad "开始时间格式无法识别：$s"; return 1; }
+  ek=$(date -d "$e" '+%Y%m%d%H%M' 2>/dev/null) || { bad "结束时间格式无法识别：$e"; return 1; }
+  if [ "$sk" -gt "$ek" ]; then bad "开始时间不能晚于结束时间"; return 1; fi
+  FLOW_START_KEY="$sk"; FLOW_END_KEY="$ek"; FLOW_RANGE_DESC="$s ~ $e"
+  return 0
+}
+
+flow_show_clients() {
+  local f files=() out
+  for f in "$FLOW_DIR"/clients_*.tsv; do [ -r "$f" ] && files+=("$f"); done
+  if [ "${#files[@]}" -eq 0 ]; then
+    note "还没有客户端流量采样数据（先在菜单第 7 项开启采样，等 1~2 分钟）"
+    return 0
+  fi
+  out=$(awk -F'\t' -v s="$FLOW_START_KEY" -v e="$FLOW_END_KEY" '
+    function hb(b) {
+      if (b >= 1073741824) return sprintf("%.2f GB", b/1073741824)
+      if (b >= 1048576) return sprintf("%.1f MB", b/1048576)
+      if (b >= 1024) return sprintf("%.0f KB", b/1024)
+      return sprintf("%d B", b)
+    }
+    {
+      day = FILENAME; sub(/^.*clients_/, "", day); sub(/\.tsv$/, "", day)
+      t = $1; gsub(":", "", t); k = day t
+      if (k < s || k > e) next
+      ip = $2; D[ip] += $3; U[ip] += $4
+      if ($5 + 0 > M[ip]) M[ip] = $5 + 0
+      T[ip] = D[ip] + U[ip]; any = 1
+    }
+    END {
+      if (!any) exit
+      for (ip in T) { n++; A[n] = ip }
+      for (i = 1; i <= n; i++) {
+        bi = i
+        for (j = i + 1; j <= n; j++) if (T[A[j]] > T[A[bi]]) bi = j
+        tmp = A[i]; A[i] = A[bi]; A[bi] = tmp
+      }
+      if (n > 30) n = 30
+      for (i = 1; i <= n; i++) {
+        ip = A[i]
+        ipd = (length(ip) > 20) ? substr(ip, 1, 18) ".." : ip
+        printf "  %-20s %10s %10s %10s %8d\n", ipd, hb(D[ip]), hb(U[ip]), hb(T[ip]), M[ip]
+      }
+    }' "${files[@]}")
+  if [ -z "$out" ]; then note "该时间段没有客户端流量记录"; return 0; fi
+  say ""
+  say "  ${B}客户端 IP 流量排行${R} ${D}（$FLOW_RANGE_DESC）${R}"
+  say "  客户端 IP                  下载       上传       合计 峰值连接"
+  say "  --------------------  ---------  ---------  ---------  --------"
+  printf '%s\n' "$out"
+}
+
+flow_show_dests() {
+  local f files=() raw ip down up total host svc hint label
+  for f in "$FLOW_DIR"/dests_*.tsv; do [ -r "$f" ] && files+=("$f"); done
+  if [ "${#files[@]}" -eq 0 ]; then
+    note "还没有目标流量采样数据（中转机/未跑代理进程时看不到最终访问目标）"
+    return 0
+  fi
+  raw=$(awk -F'\t' -v s="$FLOW_START_KEY" -v e="$FLOW_END_KEY" '
+    {
+      day = FILENAME; sub(/^.*dests_/, "", day); sub(/\.tsv$/, "", day)
+      t = $1; gsub(":", "", t); k = day t
+      if (k < s || k > e) next
+      ip = $2; D[ip] += $3; U[ip] += $4; T[ip] = D[ip] + U[ip]; any = 1
+    }
+    END {
+      if (!any) exit
+      for (ip in T) { n++; A[n] = ip }
+      for (i = 1; i <= n; i++) {
+        bi = i
+        for (j = i + 1; j <= n; j++) if (T[A[j]] > T[A[bi]]) bi = j
+        tmp = A[i]; A[i] = A[bi]; A[bi] = tmp
+      }
+      if (n > 20) n = 20
+      for (i = 1; i <= n; i++) printf "%s\t%d\t%d\t%d\n", A[i], D[A[i]], U[A[i]], T[A[i]]
+    }' "${files[@]}")
+  if [ -z "$raw" ]; then note "该时间段没有目标流量记录"; return 0; fi
+  say ""
+  say "  ${B}流量去向（目标 IP / 域名）${R} ${D}（$FLOW_RANGE_DESC）${R}"
+  say "  目标 IP           域名 / 服务                         下载       上传       合计"
+  say "  ----------------  ----------------------------  ---------  ---------  ---------"
+  while IFS=$'\t' read -r ip down up total; do
+    host=$(flow_domain_of "$ip")
+    hint=$(flow_ip_hint "$ip")
+    if [ -n "$host" ] && [ "$host" != "-" ]; then
+      svc=$(flow_service_label "$host")
+      if [ "$svc" != "$host" ]; then label="$svc"; else label="$host"; fi
+    elif [ -n "$hint" ]; then
+      label="$hint"
+    else
+      label="未知"
+    fi
+    printf '  %-16s  %-28s  %10s %10s %10s\n' "$(flow_short_ip "$ip" 16)" "${label:0:28}" \
+      "$(flow_fmt_bytes "$down")" "$(flow_fmt_bytes "$up")" "$(flow_fmt_bytes "$total")"
+  done <<<"$raw"
+  say ""
+  dim "  域名来自反向解析（PTR）+ 常见服务识别；显示的是 IP 级归属，CDN 共享 IP 不一定等于具体网站"
+}
+
+flow_report() {
+  local what="${1:-both}" yn
+  if ! systemctl is-enabled cake-fairshare-flow.timer >/dev/null 2>&1; then
+    note "流量统计采样还没开启（需要每分钟采样才能统计历史）"
+    read -rp "  现在开启？[Y/n]: " yn
+    case "${yn:-Y}" in
+      n | N) return 0 ;;
+      *)
+        if install_flow_timer; then
+          ok "已开启流量采样（约 1 分钟后开始有数据）"
+        else
+          bad "开启失败，排查： systemctl status cake-fairshare-flow.timer"
+          return 1
+        fi
+        ;;
+    esac
+  fi
+  flow_report_prompt_range || return 1
+  [ "$what" = "dests" ] || flow_show_clients
+  [ "$what" = "clients" ] || flow_show_dests
+  say ""
+  dim "  数据目录：$FLOW_DIR（保留 $DATA_KEEP_DAYS 天）；中转机只能看到上游节点，最终访问目标请在出口节点查看"
+}
+
+valid_ipv4_cidr() {
+  local v="$1" ip prefix
+  case "$v" in */*) ip="${v%/*}"; prefix="${v#*/}" ;; *) ip="$v"; prefix=32 ;; esac
+  case "$prefix" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$prefix" -ge 8 ] && [ "$prefix" -le 32 ] 2>/dev/null || return 1
+  printf '%s\n' "$ip" | awk -F. 'NF == 4 {
+    for (i = 1; i <= 4; i++) {
+      if ($i == "" || $i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+    }
+    exit 0
+  } { exit 1 }' || return 1
+  case "$ip" in 127.*|0.*) return 1 ;; esac
+  return 0
+}
+
+guard_conf_has_rules() {
+  [ -r "$GUARD_CONF" ] && grep -qvE '^[[:space:]]*(#|$)' "$GUARD_CONF"
+}
+
+guard_clear() {
+  local IPT
+  IPT=$(command -v iptables 2>/dev/null || echo /usr/sbin/iptables)
+  [ -x "$IPT" ] || return 0
+  "$IPT" -w -D INPUT -j "$GUARD_CHAIN" 2>/dev/null || true
+  "$IPT" -w -D FORWARD -j "$GUARD_CHAIN" 2>/dev/null || true
+  "$IPT" -w -F "$GUARD_CHAIN" 2>/dev/null || true
+  "$IPT" -w -X "$GUARD_CHAIN" 2>/dev/null || true
+}
+
+guard_sync() {
+  # 把 GUARD_CONF 里的封禁/限速重建到独立链 CAKE_GUARD，并挂到 INPUT/FORWARD
+  local IPT line n=0 rate maxconn
+  IPT=$(command -v iptables 2>/dev/null || echo /usr/sbin/iptables)
+  [ -x "$IPT" ] || { bad "找不到 iptables"; return 1; }
+  mkdir -p "$CONF_DIR" 2>/dev/null
+  if ! guard_conf_has_rules; then
+    guard_clear
+    return 0
+  fi
+  "$IPT" -w -N "$GUARD_CHAIN" 2>/dev/null || true
+  "$IPT" -w -F "$GUARD_CHAIN" || return 1
+  "$IPT" -w -C INPUT -j "$GUARD_CHAIN" 2>/dev/null || "$IPT" -w -I INPUT 1 -j "$GUARD_CHAIN" || return 1
+  "$IPT" -w -C FORWARD -j "$GUARD_CHAIN" 2>/dev/null || "$IPT" -w -I FORWARD 1 -j "$GUARD_CHAIN" || return 1
+  while IFS= read -r line; do
+    case "$line" in '' | \#*) continue ;; esac
+    # shellcheck disable=SC2086
+    set -- $line
+    case "${1:-}" in
+      block)
+        [ -n "${2:-}" ] || continue
+        "$IPT" -w -A "$GUARD_CHAIN" -s "$2" -j DROP || return 1
+        "$IPT" -w -A "$GUARD_CHAIN" -d "$2" -j DROP || return 1
+        ;;
+      limit)
+        [ -n "${2:-}" ] || continue
+        n=$((n + 1))
+        rate="${3:-0}"; maxconn="${4:-0}"
+        case "$rate" in '' | *[!0-9]*) rate=0 ;; esac
+        case "$maxconn" in '' | *[!0-9]*) maxconn=0 ;; esac
+        if [ "$rate" -gt 0 ]; then
+          "$IPT" -w -A "$GUARD_CHAIN" -s "$2" -p tcp -m conntrack --ctstate NEW \
+            -m hashlimit --hashlimit-above "${rate}/second" --hashlimit-burst "$((rate * 2))" \
+            --hashlimit-mode srcip --hashlimit-name "cake_lim_$n" -j DROP || return 1
+        fi
+        if [ "$maxconn" -gt 0 ]; then
+          "$IPT" -w -A "$GUARD_CHAIN" -s "$2" -p tcp \
+            -m connlimit --connlimit-above "$maxconn" --connlimit-mask 32 \
+            -j REJECT --reject-with tcp-reset || return 1
+        fi
+        ;;
+    esac
+  done <"$GUARD_CONF"
+  return 0
+}
+
+guard_show() {
+  say ""
+  say "  当前封禁 / 限速规则："
+  hr
+  if ! guard_conf_has_rules; then
+    say "  （无）"
+    return 0
+  fi
+  awk '
+    $1 == "block" { printf "  封禁  %s\n", $2; next }
+    $1 == "limit" { printf "  限速  %s   新建连接 %s/s   最大并发 %s\n", $2, $3, $4 }
+  ' "$GUARD_CONF"
+  dim "  配置：$GUARD_CONF    生效规则：iptables -S $GUARD_CHAIN"
+}
+
+menu_guard_add() {
+  local kind="$1" ip rate maxc yn
+  say ""
+  if [ "$kind" = "block" ]; then
+    read -rp "  输入要封禁的 IP 或 CIDR（如 1.2.3.4 或 1.2.3.0/24）: " ip
+  else
+    read -rp "  输入要限速的 IP 或 CIDR: " ip
+  fi
+  [ -n "$ip" ] || return 0
+  valid_ipv4_cidr "$ip" || { bad "格式不对（仅支持 IPv4 地址或 IPv4 CIDR，前缀 8~32）"; pause; return 1; }
+  if [ "$kind" = "block" ]; then
+    read -rp "  确认封禁 $ip ？（注意别把自己管理 IP 封掉）[y/N]: " yn
+    case "$yn" in y | Y) ;; *) note "已取消"; pause; return 0 ;; esac
+    mkdir -p "$CONF_DIR"
+    printf 'block %s\n' "$ip" >>"$GUARD_CONF"
+    if guard_sync; then ok "已封禁 $ip"; else bad "应用到 iptables 失败"; fi
+  else
+    read -rp "  每秒新建连接数上限（0=不限，默认 20）: " rate; rate="${rate:-20}"
+    read -rp "  最大并发连接数上限（0=不限，默认 200）: " maxc; maxc="${maxc:-200}"
+    case "$rate" in '' | *[!0-9]*) bad "请填数字"; pause; return 1 ;; esac
+    case "$maxc" in '' | *[!0-9]*) bad "请填数字"; pause; return 1 ;; esac
+    if [ "$rate" -le 0 ] && [ "$maxc" -le 0 ]; then bad "两项都为 0 就没有限制效果"; pause; return 1; fi
+    mkdir -p "$CONF_DIR"
+    printf 'limit %s %s %s\n' "$ip" "$rate" "$maxc" >>"$GUARD_CONF"
+    if guard_sync; then ok "已限速：$ip 新建连接 ${rate}/s，最大并发 ${maxc}"; else bad "应用到 iptables 失败"; fi
+    dim "  这是轻量限速：按源 IP 限制新建 TCP 连接速率与并发连接数，不是精确 Mbps 限速"
+  fi
+  pause
+}
+
+menu_guard_remove() {
+  local kind="${1:-}" ip
+  guard_show
+  read -rp "  输入要解除的 IP/CIDR（直接回车返回）: " ip
+  [ -n "$ip" ] || return 0
+  if [ ! -r "$GUARD_CONF" ]; then note "没有规则"; pause; return 0; fi
+  awk -v t="$ip" -v k="$kind" '{
+    if (($1 == "block" || $1 == "limit") && $2 == t && (k == "" || $1 == k)) next
+    print
+  }' "$GUARD_CONF" >"${GUARD_CONF}.tmp" && mv "${GUARD_CONF}.tmp" "$GUARD_CONF"
+  if guard_sync; then ok "已移除 $ip$([ -n "$kind" ] && printf ' 的%s' "$([ "$kind" = block ] && echo 封禁 || echo 限速)")"; else bad "同步 iptables 失败"; fi
+  pause
+}
+
+menu_flow() {
+  load_conf
+  local act en
+  while true; do
+    en="已关闭"
+    systemctl is-enabled cake-fairshare-flow.timer >/dev/null 2>&1 && en="已开启"
+    hr
+    say "  ${B}流量统计 / IP 管理${R}  ${D}（采样：$en）${R}"
+    hr
+    say "  1) 流量统计与去向（客户端 IP 排行 + 目标 IP/域名 排行，可选时间段）"
+    say "  2) 封禁 IP / IP 段"
+    say "  3) 解封 IP / IP 段"
+    say "  4) 按 IP 轻量限速（每秒新建连接 + 最大并发连接）"
+    say "  5) 取消 IP 限速"
+    say "  6) 查看封禁 / 限速列表"
+    say "  7) 开启 / 关闭流量统计采样"
+    say "  0) 返回"
+    read -rp "选择 [默认 1]: " act
+    case "${act:-1}" in
+      1) flow_report both; pause ;;
+      2) menu_guard_add block ;;
+      3) menu_guard_remove block ;;
+      4) menu_guard_add limit ;;
+      5) menu_guard_remove limit ;;
+      6) guard_show; pause ;;
+      7)
+        if systemctl is-enabled cake-fairshare-flow.timer >/dev/null 2>&1; then
+          systemctl disable --now cake-fairshare-flow.timer >/dev/null 2>&1
+          rm -f "${FLOW_UNIT%.service}.timer" "$FLOW_UNIT"
+          systemctl daemon-reload
+          ok "已关闭流量统计采样（历史数据保留在 $FLOW_DIR）"
+        else
+          if install_flow_timer; then
+            ok "已开启：每分钟采样一次（数据保留 $DATA_KEEP_DAYS 天）"
+          else
+            bad "开启失败，排查： systemctl status cake-fairshare-flow.timer"
+          fi
+        fi
+        pause
+        ;;
+      0 | "") return ;;
+      *) note "无效输入"; sleep 1 ;;
+    esac
+  done
 }
 
 # ---------------------------------------------------------------- 菜单动作 ----
@@ -3004,17 +3591,20 @@ do_uninstall() {
   # 1) 先停定时器与服务：停掉主服务会触发 ExecStop，把 qdisc 恢复原样
   local units="cake-fairshare.service cake-fairshare-log.service cake-fairshare-log.timer \
 cake-fairshare-report.service cake-fairshare-report.timer \
-cake-fairshare-speedtest.service cake-fairshare-speedtest.timer"
+cake-fairshare-speedtest.service cake-fairshare-speedtest.timer \
+cake-fairshare-flow.service cake-fairshare-flow.timer"
   systemctl stop $units >/dev/null 2>&1
   systemctl disable $units >/dev/null 2>&1
   rm -f "$UNIT" "$LOG_UNIT" "${LOG_UNIT%.service}.timer" \
         "$REPORT_UNIT" "${REPORT_UNIT%.service}.timer" \
-        "$SPEEDTEST_UNIT" "${SPEEDTEST_UNIT%.service}.timer"
+        "$SPEEDTEST_UNIT" "${SPEEDTEST_UNIT%.service}.timer" \
+        "$FLOW_UNIT" "${FLOW_UNIT%.service}.timer"
   systemctl daemon-reload >/dev/null 2>&1
   systemctl reset-failed $units >/dev/null 2>&1
   ok "已停用并移除 systemd 单元"
 
   # 2) 撤销整形（正常路径）；配置或状态丢失时再按实际队列兜底清理
+  guard_clear >/dev/null 2>&1 || true
   do_stop >/dev/null 2>&1 || true
   for ifc in ${IFACES:-$(primary_iface)}; do
     case "$(root_qdisc "$ifc")" in
@@ -3760,7 +4350,8 @@ draw_menu() {
   say " 11) 带宽健康报告（是否被限速，可给小白看）"
   say " 12) 测速"
   say " 13) 在线升级（GitHub / 国内镜像自动回退）"
-  say " 14) 卸载（停止整形并删除服务与配置）"
+  say " 14) 流量统计 / IP 管理（按 IP/域名看流量、封禁、轻量限速）"
+  say " 15) 卸载（停止整形并删除服务与配置）"
   say "  0) 退出"
   hr
   # 主动提示：缺什么就直接说，不用用户自己去逐项翻
@@ -3803,7 +4394,8 @@ main_menu() {
       11) health_report; pause ;;
       12) menu_speedtest ;;
       13) do_upgrade; pause ;;
-      14) do_uninstall; pause; exit 0 ;;
+      14) menu_flow ;;
+      15) do_uninstall; pause; exit 0 ;;
       0|q|Q) say ""; exit 0 ;;
       *) note "无效输入"; sleep 1 ;;
     esac
@@ -3864,6 +4456,8 @@ case "${1:-}" in
   clients)        require_root; load_conf; monitor_clients "${2:-2}" "${3:-10}" ;;
   log)            require_root; sample_once ;;
   sample)         require_root; sample_once ;;
+  flow-sample)    require_root; flow_sample_once ;;
+  flow-report)    shift; require_root; flow_report "${1:-both}" ;;
   report)         require_root; show_report "${2:-30}" ;;
   check)          require_root; load_conf; diagnose "${2:-}" ;;
   health)         require_root; health_report ;;
