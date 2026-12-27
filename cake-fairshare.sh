@@ -1269,6 +1269,7 @@ flow_report() {
   [ "$what" = "clients" ] || flow_show_dests
   say ""
   dim "  数据目录：$FLOW_DIR（保留 $DATA_KEEP_DAYS 天）；中转机只能看到上游节点，最终访问目标请在出口节点查看"
+  dim "  注：本页按每分钟 ss 采样差分统计，短连接会漏计、绝对值偏低；精确总量与去向请看菜单 10)"
 }
 
 valid_ipv4_cidr() {
@@ -1405,12 +1406,341 @@ menu_guard_remove() {
   pause
 }
 
+# ------------------------------------------------- IPv4 / IPv6 网络开关 ----
+FAMILY_CONF="${CONF_DIR}/family.conf"
+FAMILY_UNIT="/etc/systemd/system/cake-fairshare-family.service"
+FAMILY_NFT_TABLE="family_ctl"
+
+family_v6_off() {
+  [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ]
+}
+
+family_v4_off() {
+  command -v nft >/dev/null 2>&1 && nft list table inet "$FAMILY_NFT_TABLE" >/dev/null 2>&1
+}
+
+family_save_state() {
+  mkdir -p "$CONF_DIR" 2>/dev/null
+  printf 'IPV4_OFF=%s\nIPV6_OFF=%s\n' "${1:-0}" "${2:-0}" > "$FAMILY_CONF"
+}
+
+family_load_state() {
+  IPV4_OFF=0
+  IPV6_OFF=0
+  [ -r "$FAMILY_CONF" ] || return 0
+  # shellcheck disable=SC1090
+  . "$FAMILY_CONF" 2>/dev/null || true
+}
+
+family_apply_v4() {
+  local NFT tmp rc
+  NFT=$(command -v nft 2>/dev/null || echo /usr/sbin/nft)
+  [ -x "$NFT" ] || return 1
+  "$NFT" delete table inet "$FAMILY_NFT_TABLE" 2>/dev/null || true
+  [ "${1:-on}" = "off" ] || return 0
+  tmp=$(mktemp) || return 1
+  cat > "$tmp" <<'NFTEOF'
+table inet family_ctl {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    iif "lo" accept
+    meta nfproto ipv4 tcp dport 22 accept
+    meta nfproto ipv4 drop
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oif "lo" accept
+    meta nfproto ipv4 tcp sport 22 accept
+    meta nfproto ipv4 drop
+  }
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    meta nfproto ipv4 drop
+  }
+}
+NFTEOF
+  "$NFT" -f "$tmp"; rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
+family_restore_v6_addr() {
+  # 重新开启 IPv6 时，内核不会自动恢复静态地址，按 /etc/network/interfaces 加回去
+  local cfg="${1:-/etc/network/interfaces}" ifc addr gw
+  ifc=$(awk '/^[[:space:]]*iface[[:space:]].*[[:space:]]inet6[[:space:]]+static/{print $2; exit}' "$cfg" 2>/dev/null || true)
+  [ -n "$ifc" ] || return 0
+  ip link show "$ifc" >/dev/null 2>&1 || return 0
+  addr=$(awk -v i="$ifc" '
+    $1 == "iface" && $2 == i && $3 == "inet6" && $4 == "static" { f = 1; next }
+    $1 == "iface" { f = 0 }
+    f && $1 == "address" { print $2; exit }' "$cfg" 2>/dev/null || true)
+  gw=$(awk -v i="$ifc" '
+    $1 == "iface" && $2 == i && $3 == "inet6" && $4 == "static" { f = 1; next }
+    $1 == "iface" { f = 0 }
+    f && $1 == "gateway" { print $2; exit }' "$cfg" 2>/dev/null || true)
+  if [ -n "$addr" ]; then
+    if ! ip -6 addr show dev "$ifc" 2>/dev/null | grep -q "inet6 ${addr}[[:space:]]"; then
+      ip -6 addr add "$addr" dev "$ifc" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "$gw" ]; then
+    if ! ip -6 route show default 2>/dev/null | grep -q .; then
+      ip -6 route add default via "$gw" dev "$ifc" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
+family_apply_v6() {
+  local v=0
+  [ "${1:-on}" = "off" ] && v=1
+  sysctl -w "net.ipv6.conf.all.disable_ipv6=$v" >/dev/null 2>&1 || return 1
+  sysctl -w "net.ipv6.conf.default.disable_ipv6=$v" >/dev/null 2>&1 || true
+  if [ "$v" = "1" ]; then
+    printf 'net.ipv6.conf.all.disable_ipv6=1\nnet.ipv6.conf.default.disable_ipv6=1\n' > /etc/sysctl.d/98-cake-fairshare-ipv6.conf
+  else
+    rm -f /etc/sysctl.d/98-cake-fairshare-ipv6.conf
+    family_restore_v6_addr || true
+  fi
+  return 0
+}
+
+family_install_unit() {
+  mkdir -p /etc/systemd/system 2>/dev/null
+  cat > "$FAMILY_UNIT" <<'UNITEOF'
+[Unit]
+Description=Apply cake-fairshare IPv4/IPv6 switch state
+After=network-online.target
+Wants=network-online.target
+Before=cake-fairshare.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cake-fairshare family-apply
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+  systemctl daemon-reload
+  systemctl enable cake-fairshare-family.service >/dev/null 2>&1 || true
+}
+
+family_apply_state() {
+  local v4="on" v6="on"
+  family_load_state
+  [ "${IPV4_OFF:-0}" = "1" ] && v4="off"
+  [ "${IPV6_OFF:-0}" = "1" ] && v6="off"
+  family_apply_v4 "$v4" || return 1
+  family_apply_v6 "$v6" || return 1
+  return 0
+}
+
+menu_family_toggle() {
+  local fam="${1:-6}" cur new yn v4off v6off
+  family_load_state
+  v4off="${IPV4_OFF:-0}"; v6off="${IPV6_OFF:-0}"
+  if [ "$fam" = "6" ]; then
+    if family_v6_off; then cur="off"; else cur="on"; fi
+  else
+    if family_v4_off; then cur="off"; else cur="on"; fi
+  fi
+  if [ "$cur" = "on" ]; then
+    say ""
+    if [ "$fam" = "6" ]; then
+      say "  关闭 ${B}IPv6 网络${R}？"
+      dim "  关闭后本机不再使用 IPv6，代理出站全部走 IPv4；IPv4 管理不受影响。"
+    else
+      say "  关闭 ${B}IPv4 网络${R}？"
+      bad "  注意：关闭后除 SSH(22) 外所有 IPv4 流量中断（节点业务停止）；若 IPv6 也已关闭将完全断网！"
+    fi
+    read -rp "  确认关闭？输入 y 确认，其他取消: " yn
+    case "$yn" in
+      y|Y) new="off" ;;
+      *) note "已取消"; return 0 ;;
+    esac
+  else
+    new="on"
+  fi
+  if [ "$fam" = "6" ]; then
+    if [ "$new" = "off" ]; then v6off=1; else v6off=0; fi
+    if family_apply_v6 "$new"; then
+      family_save_state "$v4off" "$v6off"
+      family_install_unit
+      if [ "$new" = "off" ]; then ok "IPv6 网络已关闭"; else ok "IPv6 网络已开启"; fi
+    else
+      bad "设置 IPv6 开关失败"
+    fi
+  else
+    if [ "$new" = "off" ]; then v4off=1; else v4off=0; fi
+    if family_apply_v4 "$new"; then
+      family_save_state "$v4off" "$v6off"
+      family_install_unit
+      if [ "$new" = "off" ]; then ok "IPv4 网络已关闭（仅保留 SSH 22）"; else ok "IPv4 网络已开启"; fi
+    else
+      bad "设置 IPv4 开关失败"
+    fi
+  fi
+}
+
+# ---------------------------------------------------- nft 精确流量计费 ----
+ACCT_TABLE="cake_acct"
+ACCT_NFT_FILE="/etc/nftables-cake-acct.nft"
+ACCT_DIR="/var/lib/cake-fairshare/acct"
+ACCT_IX_IP="103.74.192.116"
+
+acct_table_exists() {
+  command -v nft >/dev/null 2>&1 && nft list table inet "$ACCT_TABLE" >/dev/null 2>&1
+}
+
+acct_iface() {
+  local ifc="${IFACES:-ens18}"
+  printf '%s' "${ifc%% *}"
+}
+
+acct_write_nft_file() {
+  cat > "$ACCT_NFT_FILE" <<NFTEOF
+table inet ${ACCT_TABLE} {
+  set down4 { type ipv4_addr; flags dynamic; size 65535; }
+  set up4   { type ipv4_addr; flags dynamic; size 65535; }
+  set down6 { type ipv6_addr; flags dynamic; size 65535; }
+  set up6   { type ipv6_addr; flags dynamic; size 65535; }
+  chain acct_in {
+    type filter hook input priority -1; policy accept;
+    iifname != "lo" ip saddr != ${ACCT_IX_IP} update @down4 { ip saddr counter }
+    iifname != "lo" ip6 saddr != ::1 update @down6 { ip6 saddr counter }
+  }
+  chain acct_out {
+    type filter hook output priority -1; policy accept;
+    oifname != "lo" ip daddr != ${ACCT_IX_IP} update @up4 { ip daddr counter }
+    oifname != "lo" ip6 daddr != ::1 update @up6 { ip6 daddr counter }
+  }
+}
+NFTEOF
+}
+
+acct_set_nic_baseline() {
+  local ifc rx tx
+  ifc=$(acct_iface)
+  rx=$(cat "/sys/class/net/$ifc/statistics/rx_bytes" 2>/dev/null || echo 0)
+  tx=$(cat "/sys/class/net/$ifc/statistics/tx_bytes" 2>/dev/null || echo 0)
+  mkdir -p "$ACCT_DIR" 2>/dev/null
+  printf '%s %s %s\n' "$(date +%s)" "$rx" "$tx" > "$ACCT_DIR/nic_baseline"
+}
+
+acct_init() {
+  mkdir -p "$ACCT_DIR" 2>/dev/null
+  if ! acct_table_exists; then
+    acct_write_nft_file
+    nft -f "$ACCT_NFT_FILE" 2>/dev/null || { bad "nft 精确计费表加载失败"; return 1; }
+  fi
+  [ -f "$ACCT_DIR/nic_baseline" ] || acct_set_nic_baseline
+  return 0
+}
+
+acct_dump_set() {
+  nft list set inet "$ACCT_TABLE" "$1" 2>/dev/null | tr '\n' ' ' \
+    | grep -oE '[0-9a-fA-F:.]+ counter packets [0-9]+ bytes [0-9]+' \
+    | awk '{print $1, $4, $6}'
+}
+
+acct_show() {
+  local ifc d base_epoch rx0 tx0 base_t rx tx rows shown
+  if ! acct_table_exists; then
+    note "精确计费表未启用（执行：cake-fairshare acct-init）"
+    return 0
+  fi
+  ifc=$(acct_iface)
+  d="$ACCT_DIR"
+  base_epoch=""; rx0=0; tx0=0
+  if [ -r "$d/nic_baseline" ]; then
+    read -r base_epoch rx0 tx0 _ < "$d/nic_baseline" || true
+  fi
+  rows=$(
+    {
+      acct_dump_set down4 | awk '{print "d", $1, $3}'
+      acct_dump_set up4   | awk '{print "u", $1, $3}'
+      acct_dump_set down6 | awk '{print "d", $1, $3}'
+      acct_dump_set up6   | awk '{print "u", $1, $3}'
+    } | awk '
+      { ip=$2; b=$3+0; seen[ip]=1
+        if ($1=="d") D[ip]+=b; else U[ip]+=b }
+      END{ for (ip in seen) printf "%s %.0f %.0f %.0f\n", ip, D[ip], U[ip], D[ip]+U[ip] }' \
+      | sort -k4,4nr
+  )
+  if [ -z "$rows" ]; then
+    note "精确计费暂无数据（统计表刚建立或今天还没有流量）"
+    return 0
+  fi
+  say ""
+  say "  ${B}精确流量去向（nftables 逐包计数，无采样漏计）${R}"
+  if [ -n "$base_epoch" ]; then
+    base_t=$(date -d "@$base_epoch" '+%F %H:%M' 2>/dev/null || echo "$base_epoch")
+    dim "  统计起点：$base_t（每天 00:00 自动归档并清零）"
+  fi
+  say "  目标 IP           域名 / 服务                         下载        上传        合计"
+  say "  ----------------  ----------------------------  ---------  ---------  ---------"
+  shown=$(printf '%s\n' "$rows" | head -20)
+  while read -r ip dd uu tt; do
+    [ -n "$ip" ] || continue
+    host=$(flow_domain_of "$ip")
+    hint=$(flow_ip_hint "$ip")
+    if [ -n "$host" ] && [ "$host" != "-" ]; then
+      svc=$(flow_service_label "$host")
+      if [ "$svc" != "$host" ]; then label="$svc"; else label="$host"; fi
+    elif [ -n "$hint" ]; then
+      label="$hint"
+    else
+      label="未知"
+    fi
+    printf '  %-16s  %-28s  %10s %10s %10s\n' "$(flow_short_ip "$ip" 16)" "${label:0:28}" \
+      "$(flow_fmt_bytes "$dd")" "$(flow_fmt_bytes "$uu")" "$(flow_fmt_bytes "$tt")"
+  done <<< "$shown"
+  read -r nip dcnt dsum usum tsum < <(printf '%s\n' "$rows" | awk '{n++; d+=$2; u+=$3} END{printf "%.0f %.0f %.0f %.0f %.0f\n", n+0, n+0, d+0, u+0, d+u+0}')
+  say ""
+  printf '  互联网侧合计（%s 个目标 IP）：下载 %s  上传 %s  合计 %s\n' "$nip" \
+    "$(flow_fmt_bytes "$dsum")" "$(flow_fmt_bytes "$usum")" "$(flow_fmt_bytes "$tsum")"
+  rx=$(cat "/sys/class/net/$ifc/statistics/rx_bytes" 2>/dev/null || echo 0)
+  tx=$(cat "/sys/class/net/$ifc/statistics/tx_bytes" 2>/dev/null || echo 0)
+  if [ -n "$base_epoch" ] && [ "$rx" -ge "$rx0" ] 2>/dev/null && [ "$tx" -ge "$tx0" ] 2>/dev/null; then
+    printf '  本机网卡同区间实测 RX %s + TX %s = %s（与云后台计费口径一致）\n' \
+      "$(flow_fmt_bytes $((rx - rx0)))" "$(flow_fmt_bytes $((tx - tx0)))" "$(flow_fmt_bytes $((rx + tx - rx0 - tx0)))"
+  fi
+  dim "  说明：按连接对端 IP 逐包累计（iX 入口 $ACCT_IX_IP 已排除）；网卡总量 = 互联网侧 + iX 侧双向合计"
+}
+
+acct_daily() {
+  local d f ymd
+  acct_table_exists || return 0
+  d="$ACCT_DIR"; mkdir -p "$d"
+  ymd=$(date -d yesterday +%Y%m%d 2>/dev/null || date +%Y%m%d)
+  f="$d/nft_dest_${ymd}.tsv"
+  {
+    acct_dump_set down4 | awk '{print $1, $3, 0}'
+    acct_dump_set up4   | awk '{print $1, 0, $3}'
+    acct_dump_set down6 | awk '{print $1, $3, 0}'
+    acct_dump_set up6   | awk '{print $1, 0, $3}'
+  } | awk '
+      { ip=$1; d[ip]+=$2; u[ip]+=$3; seen[ip]=1 }
+      END{ for (ip in seen) printf "%s\t%.0f\t%.0f\t%.0f\n", ip, d[ip], u[ip], d[ip]+u[ip] }' \
+    | sort -k4,4nr > "$f"
+  nft flush set inet "$ACCT_TABLE" down4 2>/dev/null || true
+  nft flush set inet "$ACCT_TABLE" up4 2>/dev/null || true
+  nft flush set inet "$ACCT_TABLE" down6 2>/dev/null || true
+  nft flush set inet "$ACCT_TABLE" up6 2>/dev/null || true
+  acct_set_nic_baseline
+  echo "$(date '+%F %T') archived $f and flushed sets" >> /var/log/cake-fairshare-acct.log 2>/dev/null || true
+  return 0
+}
+
 menu_flow() {
   load_conf
-  local act en
+  local act en v4s v6s
   while true; do
     en="已关闭"
     systemctl is-enabled cake-fairshare-flow.timer >/dev/null 2>&1 && en="已开启"
+    if family_v4_off; then v4s="已关闭（仅保留 SSH）"; else v4s="已开启"; fi
+    if family_v6_off; then v6s="已关闭"; else v6s="已开启"; fi
     hr
     say "  ${B}流量统计 / IP 管理${R}  ${D}（采样：$en）${R}"
     hr
@@ -1421,6 +1751,9 @@ menu_flow() {
     say "  5) 取消 IP 限速"
     say "  6) 查看封禁 / 限速列表"
     say "  7) 开启 / 关闭流量统计采样"
+    say "  8) IPv4 网络开关（当前：$v4s）"
+    say "  9) IPv6 网络开关（当前：$v6s）"
+    say " 10) 精确流量去向（nftables 逐包计数，无漏计）"
     say "  0) 返回"
     read -rp "选择 [默认 1]: " act
     case "${act:-1}" in
@@ -1445,6 +1778,9 @@ menu_flow() {
         fi
         pause
         ;;
+      8) menu_family_toggle 4; pause ;;
+      9) menu_family_toggle 6; pause ;;
+      10) acct_show; pause ;;
       0 | "") return ;;
       *) note "无效输入"; sleep 1 ;;
     esac
@@ -3831,6 +4167,257 @@ EOF
   systemctl try-restart cake-fairshare-log.timer >/dev/null 2>&1
 }
 
+# ------------------------------------------------- 推特网络访问优化 ----
+# 检测 video.twimg.com（Twitter 视频 Fastly CDN）各候选边缘 IP 的 HTTPS 首字节，
+# 取最快者为“主”、次快者为“备”，写入 /etc/hosts 固定；便于在任意节点复用。
+
+TW_HOSTS_FILE="/etc/hosts"
+TW_BLOCK_BEGIN="# BEGIN cake-fairshare twitter-opt"
+TW_BLOCK_END="# END cake-fairshare twitter-opt"
+TW_CONF="${CONF_DIR}/twitter-opt.conf"
+TW_HOST_DEFAULT="video.twimg.com"
+TW_CANDIDATES_DEF="140.248.164.158 140.248.164.159 199.232.160.158 199.232.160.159"
+
+tw_load_cfg() {
+  TW_HOST="$TW_HOST_DEFAULT"
+  TW_CANDIDATES="$TW_CANDIDATES_DEF"
+  if [ -r "$TW_CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$TW_CONF" 2>/dev/null || true
+  fi
+  [ -n "${TW_HOST:-}" ] || TW_HOST="$TW_HOST_DEFAULT"
+  [ -n "${TW_CANDIDATES:-}" ] || TW_CANDIDATES="$TW_CANDIDATES_DEF"
+}
+
+tw_save_cfg() {
+  mkdir -p "$CONF_DIR"
+  {
+    printf '# 推特网络访问优化（cake-fairshare）\n'
+    printf 'TW_HOST=%s\n' "$TW_HOST"
+    printf 'TW_CANDIDATES="%s"\n' "$TW_CANDIDATES"
+  } >"$TW_CONF"
+}
+
+# 探测单个候选 IP，返回最小 TLS 握手毫秒数；全部失败返回 X
+# 说明：video.twimg.com 的真实视频分片走边缘缓存（本地边缘 RTT 0.5ms 级、首字节 ~45ms）；
+# 根路径 "/" 的 400 会回源、不能代表视频速度，因此这里用连接/TLS 握手耗时选边缘。
+tw_probe_ip() {
+  local ip="$1" i out tls code ms best=999999
+  for i in 1 2; do
+    out=$(curl -s -o /dev/null -m 6 --resolve "${TW_HOST}:443:${ip}" \
+      -w '%{time_appconnect} %{http_code}' "https://${TW_HOST}/" 2>/dev/null) || out=""
+    tls=${out%% *}
+    code=${out##* }
+    case "${code:-000}" in 000 | '') continue ;; esac
+    case "$tls" in '' | *[!0-9.]*) continue ;; esac
+    ms=$(awk -v t="$tls" 'BEGIN{printf "%d", t*1000}')
+    [ "$ms" -lt "$best" ] && best="$ms"
+  done
+  if [ "$best" -ge 999999 ]; then printf 'X'; else printf '%d' "$best"; fi
+}
+
+tw_hosts_show() {
+  awk -v b="$TW_BLOCK_BEGIN" -v e="$TW_BLOCK_END" \
+    '$0==b{f=1} f{print} $0==e{f=0}' "$TW_HOSTS_FILE" 2>/dev/null
+}
+
+tw_apply_hosts() {
+  local pri="$1" bak="$2" ts tmp
+  ts=$(date +%Y%m%d%H%M%S)
+  cp -a "$TW_HOSTS_FILE" "/root/hosts-backup-twitter-${ts}" 2>/dev/null || true
+  tmp=$(mktemp)
+  awk -v b="$TW_BLOCK_BEGIN" -v e="$TW_BLOCK_END" '
+    $0==b{skip=1; next}
+    skip && $0==e{skip=0; next}
+    !skip{print}' "$TW_HOSTS_FILE" >"$tmp"
+  {
+    cat "$tmp"
+    printf '%s\n' "$TW_BLOCK_BEGIN"
+    printf '# %s 主备边缘 IP（cake-fairshare twitter-opt 自动维护）\n' "$TW_HOST"
+    [ -n "$pri" ] && printf '%s %s\n' "$pri" "$TW_HOST"
+    [ -n "$bak" ] && [ "$bak" != "$pri" ] && printf '%s %s\n' "$bak" "$TW_HOST"
+    printf '%s\n' "$TW_BLOCK_END"
+  } >"${tmp}.new"
+  if [ -s "${tmp}.new" ]; then
+    cat "${tmp}.new" >"$TW_HOSTS_FILE"
+    rm -f "$tmp" "${tmp}.new"
+    return 0
+  fi
+  rm -f "$tmp" "${tmp}.new"
+  return 1
+}
+
+tw_hosts_clear() {
+  local tmp
+  tmp=$(mktemp)
+  awk -v b="$TW_BLOCK_BEGIN" -v e="$TW_BLOCK_END" '
+    $0==b{skip=1; next}
+    skip && $0==e{skip=0; next}
+    !skip{print}' "$TW_HOSTS_FILE" >"$tmp"
+  cat "$tmp" >"$TW_HOSTS_FILE"
+  rm -f "$tmp"
+}
+
+tw_optimize() {
+  load_conf
+  tw_load_cfg
+  say "  正在检测 ${TW_HOST} 各候选边缘 IP（每 IP 2 次 TLS 握手）..."
+  local ip ms pri="" bak="" best=999999 second=999999
+  printf '  %-18s %s\n' "IP" "TLS握手(ms)"
+  for ip in $TW_CANDIDATES; do
+    case "$ip" in *[!0-9.]*) continue ;; esac
+    ms=$(tw_probe_ip "$ip")
+    if [ "$ms" = "X" ]; then
+      printf '  %-18s %s\n' "$ip" "失败/超时"
+      continue
+    fi
+    printf '  %-18s %-8s\n' "$ip" "$ms"
+    if [ "$ms" -lt "$best" ]; then
+      second="$best"; bak="$pri"; best="$ms"; pri="$ip"
+    elif [ "$ms" -lt "$second" ]; then
+      second="$ms"; bak="$ip"
+    fi
+  done
+  if [ -z "$pri" ]; then
+    bad "所有候选 IP 都探测失败，未修改 hosts"
+    return 1
+  fi
+  tw_apply_hosts "$pri" "${bak:-}"
+  ok "已固定 ${TW_HOST} -> 主 ${pri}（${best}ms） 备 ${bak:-无}（${second:-?}ms）"
+  dim "  已写入 ${TW_HOSTS_FILE}（原文件备份到 /root/hosts-backup-twitter-*）"
+  getent hosts "$TW_HOST" 2>/dev/null | sed 's/^/  /' || true
+}
+
+tw_show() {
+  load_conf
+  tw_load_cfg
+  local lines ip ms
+  lines=$(tw_hosts_show)
+  if [ -n "$lines" ]; then
+    say "  当前 hosts 固定："
+    printf '%s\n' "$lines" | sed 's/^/    /'
+  else
+    note "当前未固定 ${TW_HOST}（走系统 DNS）"
+  fi
+  say "  候选：$TW_CANDIDATES"
+  say "  实时 TLS 握手测试："
+  for ip in $TW_CANDIDATES; do
+    case "$ip" in *[!0-9.]*) continue ;; esac
+    ms=$(tw_probe_ip "$ip")
+    if [ "$ms" = "X" ]; then
+      printf '    %-18s %s\n' "$ip" "失败/超时"
+    else
+      printf '    %-18s %s ms\n' "$ip" "$ms"
+    fi
+  done
+}
+
+tw_test_now() {
+  tw_load_cfg
+  say "  当前系统解析 ${TW_HOST}："
+  getent hosts "$TW_HOST" 2>/dev/null | sed 's/^/    /' || true
+  curl -s -o /dev/null -m 10 \
+    -w '  首字节 %{time_starttransfer}s  TLS %{time_appconnect}s  总计 %{time_total}s  HTTP %{http_code}\n' \
+    "https://${TW_HOST}/" 2>/dev/null || bad "请求失败"
+}
+
+tw_auto_enabled() {
+  systemctl is-enabled cake-fairshare-twitter.timer >/dev/null 2>&1
+}
+
+tw_install_timer() {
+  local unit="/etc/systemd/system/cake-fairshare-twitter.service"
+  cat >"$unit" <<'EOF'
+[Unit]
+Description=CAKE twitter-opt (pick fastest video CDN edge IP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cake-fairshare twitter-opt
+Nice=10
+EOF
+  cat >"${unit%.service}.timer" <<'EOF'
+[Unit]
+Description=CAKE twitter-opt timer
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now cake-fairshare-twitter.timer >/dev/null 2>&1
+  systemctl restart cake-fairshare-twitter.timer >/dev/null 2>&1
+}
+
+tw_remove_timer() {
+  systemctl disable --now cake-fairshare-twitter.timer >/dev/null 2>&1
+  rm -f /etc/systemd/system/cake-fairshare-twitter.service \
+    /etc/systemd/system/cake-fairshare-twitter.timer
+  systemctl daemon-reload
+}
+
+menu_twitter() {
+  local act en cur newc
+  load_conf
+  tw_load_cfg
+  while true; do
+    en="已关闭"
+    tw_auto_enabled && en="已开启（每 6 小时）"
+    cur=$(tw_hosts_show | grep -vE '^#|^$' | awk '{print $1}' | paste -sd'/' - 2>/dev/null)
+    hr
+    say "  ${B}推特网络访问优化${R}（${TW_HOST} 固定：${cur:-未固定}；自动复检：$en）"
+    hr
+    say "  1) 立即检测并固定最快 IP（主 + 备）"
+    say "  2) 查看当前固定状态 + 实时测速"
+    say "  3) 测试当前 ${TW_HOST} 首字节"
+    say "  4) 恢复自动 DNS（移除 hosts 固定）"
+    say "  5) 开启 / 关闭每 6 小时自动复检"
+    say "  6) 自定义候选 IP 列表"
+    say "  0) 返回"
+    read -rp "选择 [默认 1]: " act
+    case "${act:-1}" in
+      1) tw_optimize; pause ;;
+      2) tw_show; pause ;;
+      3) tw_test_now; pause ;;
+      4)
+        tw_hosts_clear
+        ok "已移除固定（${TW_HOST} 恢复走系统 DNS）"
+        pause
+        ;;
+      5)
+        if tw_auto_enabled; then
+          tw_remove_timer
+          ok "已关闭自动复检"
+        else
+          tw_install_timer
+          ok "已开启：每 6 小时自动复检并更新主备 IP"
+        fi
+        pause
+        ;;
+      6)
+        say "  当前候选：$TW_CANDIDATES"
+        read -rp "  输入新候选 IP（空格分隔，回车不改）: " newc
+        if [ -n "$newc" ]; then
+          if printf '%s' "$newc" | grep -qE '^[0-9. ]+$'; then
+            TW_CANDIDATES="$newc"; tw_save_cfg; ok "已保存候选列表"
+          else
+            bad "只允许 IP 和空格"
+          fi
+        fi
+        pause
+        ;;
+      0 | "") return ;;
+      *) note "无效输入"; sleep 1 ;;
+    esac
+  done
+}
+
 menu_log() {
   local act n
   say ""
@@ -4352,6 +4939,7 @@ draw_menu() {
   say " 13) 在线升级（GitHub / 国内镜像自动回退）"
   say " 14) 流量统计 / IP 管理（按 IP/域名看流量、封禁、轻量限速）"
   say " 15) 卸载（停止整形并删除服务与配置）"
+  say " 16) 推特网络访问优化（自动检测 + 固定视频 CDN IP）"
   say "  0) 退出"
   hr
   # 主动提示：缺什么就直接说，不用用户自己去逐项翻
@@ -4396,6 +4984,7 @@ main_menu() {
       13) do_upgrade; pause ;;
       14) menu_flow ;;
       15) do_uninstall; pause; exit 0 ;;
+      16) menu_twitter ;;
       0|q|Q) say ""; exit 0 ;;
       *) note "无效输入"; sleep 1 ;;
     esac
@@ -4432,6 +5021,7 @@ cake-fairshare v${VERSION} — 按在线人数自动平分带宽
   cake-fairshare sync-units     把 systemd unit 同步到当前版本的模板
   cake-fairshare uninstall [--yes] [--keep-data]
                                 停止整形并彻底卸载；--keep-data 保留日志与测速历史
+  cake-fairshare twitter-opt    推特访问优化：检测 video.twimg.com 边缘 IP 并固定主备
   cake-fairshare --help
 
 配置：${CONF}
@@ -4458,6 +5048,15 @@ case "${1:-}" in
   sample)         require_root; sample_once ;;
   flow-sample)    require_root; flow_sample_once ;;
   flow-report)    shift; require_root; flow_report "${1:-both}" ;;
+  family-apply)   require_root; family_apply_state ;;
+  acct-init)      require_root; load_conf; acct_init ;;
+  acct-show)      require_root; load_conf; acct_show ;;
+  acct-daily)     require_root; load_conf; acct_daily ;;
+  twitter-opt)       require_root; tw_optimize ;;
+  twitter-opt-show)  require_root; tw_show ;;
+  twitter-opt-test)  require_root; tw_test_now ;;
+  twitter-opt-reset) require_root; tw_load_cfg; tw_hosts_clear ;;
+  twitter-opt-auto)  require_root; tw_load_cfg; if tw_auto_enabled; then tw_remove_timer; else tw_install_timer; fi ;;
   report)         require_root; show_report "${2:-30}" ;;
   check)          require_root; load_conf; diagnose "${2:-}" ;;
   health)         require_root; health_report ;;
