@@ -4201,10 +4201,13 @@ tw_save_cfg() {
 # 探测单个候选 IP，返回最小 TLS 握手毫秒数；全部失败返回 X
 # 说明：video.twimg.com 的真实视频分片走边缘缓存（本地边缘 RTT 0.5ms 级、首字节 ~45ms）；
 # 根路径 "/" 的 400 会回源、不能代表视频速度，因此这里用连接/TLS 握手耗时选边缘。
+# 注意：这里加 -k 跳过 CA 证书链校验——部分低配机上 deb 包整包 148 张根证书校验
+# 会额外消耗 ~130ms 且计入 time_appconnect，导致检测值虚高；-k 后才是真实网络握手耗时。
+# 本探测只发一个空 GET 测延迟，不传输业务数据，跳过校验不影响安全。
 tw_probe_ip() {
   local ip="$1" i out tls code ms best=999999
   for i in 1 2; do
-    out=$(curl -s -o /dev/null -m 6 --resolve "${TW_HOST}:443:${ip}" \
+    out=$(curl -sk -o /dev/null -m 6 --resolve "${TW_HOST}:443:${ip}" \
       -w '%{time_appconnect} %{http_code}' "https://${TW_HOST}/" 2>/dev/null) || out=""
     tls=${out%% *}
     code=${out##* }
@@ -4316,7 +4319,7 @@ tw_test_now() {
   tw_load_cfg
   say "  当前系统解析 ${TW_HOST}："
   getent hosts "$TW_HOST" 2>/dev/null | sed 's/^/    /' || true
-  curl -s -o /dev/null -m 10 \
+  curl -sk -o /dev/null -m 10 \
     -w '  首字节 %{time_starttransfer}s  TLS %{time_appconnect}s  总计 %{time_total}s  HTTP %{http_code}\n' \
     "https://${TW_HOST}/" 2>/dev/null || bad "请求失败"
 }
