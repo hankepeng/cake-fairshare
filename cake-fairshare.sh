@@ -4266,15 +4266,20 @@ tw_optimize() {
   tw_load_cfg
   say "  正在检测 ${TW_HOST} 各候选边缘 IP（每 IP 2 次 TLS 握手）..."
   local ip ms pri="" bak="" best=999999 second=999999
+  local cur_pri="" cur_res="" results="" keep=0
+  # 当前 hosts 已固定的主 IP（块内第一条非注释记录）
+  cur_pri=$(tw_hosts_show 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | awk 'NR==1{print $1}')
   printf '  %-18s %s\n' "IP" "TLS握手(ms)"
   for ip in $TW_CANDIDATES; do
     case "$ip" in *[!0-9.]*) continue ;; esac
     ms=$(tw_probe_ip "$ip")
     if [ "$ms" = "X" ]; then
       printf '  %-18s %s\n' "$ip" "失败/超时"
+      results="${results} ${ip}=X"
       continue
     fi
     printf '  %-18s %-8s\n' "$ip" "$ms"
+    results="${results} ${ip}=${ms}"
     if [ "$ms" -lt "$best" ]; then
       second="$best"; bak="$pri"; best="$ms"; pri="$ip"
     elif [ "$ms" -lt "$second" ]; then
@@ -4284,6 +4289,24 @@ tw_optimize() {
   if [ -z "$pri" ]; then
     bad "所有候选 IP 都探测失败，未修改 hosts"
     return 1
+  fi
+  # 网络瞬时抖动可能让本地边缘探测超时，此时会被慢的远端边缘“选上”；
+  # 若当前 hosts 固定的主 IP 本身在候选里、且本次探测失败/超时，则保留原 hosts 不切换，
+  # 避免一次抖动把主备固定到远端 6 小时，等下次复检再评估。
+  if [ -n "$cur_pri" ] && [ "$cur_pri" != "$pri" ]; then
+    case " ${TW_CANDIDATES} " in
+      *" ${cur_pri} "*)
+        cur_res=$(printf '%s\n' $results | awk -F= -v k="$cur_pri" '$1==k{v=$2} END{print v}')
+        if [ -z "$cur_res" ] || [ "$cur_res" = "X" ]; then
+          keep=1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$keep" -eq 1 ]; then
+    note "当前固定的 ${cur_pri} 本次探测失败/超时，保留原 hosts 不切换（下次复检再试）"
+    dim "  未修改 ${TW_HOSTS_FILE}"
+    return 0
   fi
   tw_apply_hosts "$pri" "${bak:-}"
   ok "已固定 ${TW_HOST} -> 主 ${pri}（${best}ms） 备 ${bak:-无}（${second:-?}ms）"
