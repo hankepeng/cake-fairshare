@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-VERSION="3.7.0"
+VERSION="3.7.1"
 # ---- 默认参数（新节点一键部署时的取值，按需修改这两行即可）----
 # 180mbit = 腾讯云轻量 200M 峰值套餐的 90%，留出余量避免长期贴顶被限速；
 # 换成 30M/100M 套餐时改成 27mbit/90mbit
@@ -2188,46 +2188,6 @@ menu_service() {
       fi
       ;;
   esac
-  pause
-}
-
-menu_advice() {
-  say ""
-  say "${B}IPv6 与多 IP 用户：为什么会多拿份额${R}"
-  hr
-  say "  CAKE 的公平单位是「IP 地址」，不是面板账号。以下情况会偏离 1/N："
-  say "    · 同一用户双栈（v4+v6 同时连）→ 被识别成 2 个 host，拿 2 份"
-  say "    · 同一用户多台设备 → 每台一份"
-  say "    · IPv6 临时地址（RFC4941）频繁更换 → 可能被当成新 host"
-  say "    · 多人共用同一出口 IP（CGNAT）→ 只拿 1 份"
-  hr
-  say "  若要严格按用户归并，可把同一用户的地址映射到固定 host 哈希。"
-  say "  tc-cake(8) 支持用 tc filter 的 classid 覆盖 host 哈希（major 部分），"
-  say "  链路为：nftables 按前缀打 mark → tc fw 分类器转 classid → cake 归并。"
-  say ""
-  dim "  以下示例未经实测，请先在测试机验证再上生产："
-  say ""
-  say "    # 1) cake 需带 handle"
-  say "    tc qdisc replace dev eth0 root handle 1: cake bandwidth 95mbit dual-dsthost"
-  say ""
-  say "    # 2) nft 按用户前缀打 mark"
-  say "    nft add table inet cakehost"
-  say "    nft add set inet cakehost u1 '{ type ipv6_addr; flags interval; }'"
-  say "    nft add element inet cakehost u1 '{ 2001:db8:1::/64 }'"
-  say "    nft add chain inet cakehost mark '{ type filter hook prerouting priority mangle; }'"
-  say "    nft add rule inet cakehost mark ip6 saddr @u1 meta mark set 1"
-  say ""
-  say "    # 3) tc fw 把 mark 转成 cake 的 host classid"
-  say "    tc filter add dev eth0 parent 1: handle 0x1 fw classid 1:1"
-  say "    tc filter add dev eth0 parent 1: handle 0x2 fw classid 1:2"
-  say ""
-  note "维护成本高（每加一个用户要改 nft 集合），普通节点没必要，"
-  note "先接受 IP 粒度误差更省事。"
-  hr
-  say "  ${B}多队列网卡（mq）提示${R}"
-  say "    状态里 qdisc 显示 mq 时，说明网卡有多个发送队列，cake 不能直接挂 root。"
-  say "    处理：ethtool -L <网卡> combined 1"
-  say "    回滚：先用 ethtool -l <网卡> 记下原队列数，再 ethtool -L <网卡> combined N"
   pause
 }
 
@@ -4957,7 +4917,6 @@ draw_menu() {
   say "  5) 停止整形并恢复原始 qdisc"
   say "  6) 开机自启（安装 / 移除 / 查看）"
   say "  7) 只改带宽（不动网卡与方向）"
-  say "  8) IPv6 与多 IP 用户说明（进阶）"
   say "  9) 高级：分方向微调 / cake 参数（一般不用动）"
   say " 10) 采样日志与现场诊断"
   say " 11) 带宽健康报告（是否被限速，可给小白看）"
@@ -5002,7 +4961,6 @@ main_menu() {
       5) menu_stop ;;
       6) menu_service ;;
       7) menu_rate ;;
-      8) menu_advice ;;
       9) menu_advanced ;;
       10) menu_log ;;
       11) health_report; pause ;;
